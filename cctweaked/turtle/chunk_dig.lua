@@ -12,6 +12,10 @@ local MAX_FIND_DEPTH = 384
 local SAFETY_MARGIN = 32
 local MIN_PROGRESS = 64
 local RETRY_SECONDS = 5
+-- Item IDs never burned, even though turtle.refuel accepts them. Any other
+-- item the turtle can burn counts as fuel, e.g.
+-- {["minecraft:oak_log"]=true, ["minecraft:chest"]=true}
+local FUEL_EXCLUDE = {}
 
 local args = {...}
 if not turtle then error("Run chunk_dig on a mining turtle", 0) end
@@ -660,6 +664,16 @@ local function cargoSpace()
     end
     return emptySlot()
 end
+local learnedFuel = {}
+-- True if turtle.refuel would accept the item in this slot (consumes nothing).
+local function isFuel(slot)
+    local d=turtle.getItemDetail(slot)
+    if not d or FUEL_EXCLUDE[d.name] then return false end
+    turtle.select(slot)
+    local ok=turtle.refuel(0)
+    turtle.select(1)
+    return ok and true or false,d
+end
 local function burn(slot)
     turtle.select(slot)
     local d=turtle.getItemDetail(slot)
@@ -668,6 +682,8 @@ local function burn(slot)
     turtle.select(1)
     if ok and fuel()>before then
         S.lastFuel=d.name
+        -- Learn values of fuels not in the table; only exact if not capped.
+        if not fuelValues[d.name] and fuel()<limit() then learnedFuel[d.name]=fuel()-before end
         return true
     end
     return false
@@ -675,7 +691,7 @@ end
 local function carried(need)
     if fuel() >= need then return end
     for i=1,16 do
-        while fuel()<need and turtle.getItemCount(i)>0 and burn(i) do end
+        while fuel()<need and turtle.getItemCount(i)>0 and isFuel(i) and burn(i) do end
     end
 end
 local function carriedBlocks(need)
@@ -760,7 +776,6 @@ end
 -- next one. The attempt is checkpointed with a snapshot of the turtle
 -- inventory taken before the first pull, so after a reboot anything above
 -- that snapshot is known to be unprocessed intake, never ordinary cargo.
-local INTAKE_FUEL = {[COAL_BLOCK]=true}
 local INTAKE_PULLS = 4
 local INTAKE_RETRY_SECONDS = 60
 local intakeHold -- {untilTime, listing, message}; in memory only
@@ -768,6 +783,17 @@ local intakeHold -- {untilTime, listing, message}; in memory only
 local function roomForFuel(t)
     local headroom=limit()-fuel()
     return headroom>=fuelValues[COAL_BLOCK] or (not t.final and fuel()<t.need and headroom>0)
+end
+-- Burn one item now only if its fuel fits, or it is needed for this trip.
+-- Unknown values are learned from the first burn.
+local function canBurn(t,name)
+    if fuel()==math.huge or FUEL_EXCLUDE[name] then return false end
+    local headroom=limit()-fuel()
+    if headroom<=0 then return false end
+    local v=fuelValues[name] or learnedFuel[name]
+    local short=not t.final and fuel()<t.need
+    if v then return headroom>=v or short end
+    return short or headroom>=fuelValues[COAL_BLOCK]
 end
 local function bufferSlot()
     if not cargoSpace() then return end
@@ -817,7 +843,7 @@ local function storageListing(which)
     for slot,d in pairs(items) do
         if type(d)=="table" and type(d.name)=="string" then
             keys[#keys+1]=tostring(slot) .. "=" .. d.name .. "x" .. tostring(d.count)
-            if INTAKE_FUEL[d.name] then coal=true end
+            if (fuelValues[d.name] or learnedFuel[d.name]) and not FUEL_EXCLUDE[d.name] then coal=true end
         end
     end
     table.sort(keys)
@@ -844,11 +870,11 @@ local function intakeStep(t)
     local top=physicalSide(S.output)=="top"
     if I.stage=="done" then return end
     -- Burn received fuel first, so it is never returned or unloaded unburned.
+    -- Any item turtle.refuel accepts counts, unless listed in FUEL_EXCLUDE.
     for i=1,16 do
-        local d,n=intakeExtra(t,i)
-        while n>0 and INTAKE_FUEL[d.name] and roomForFuel(t) and fuel()~=math.huge do
-            if not burn(i) then break end
-            n=n-1
+        while true do
+            local d,n=intakeExtra(t,i)
+            if n<=0 or not canBurn(t,d.name) or not isFuel(i) or not burn(i) then break end
         end
     end
     if I.stage=="pull" then
@@ -904,11 +930,11 @@ local function intakeProblem(I,hasCoalListed)
         return "shared inventory gave no items (empty, or it does not allow extraction" .. (I.why and (": " .. I.why) or "") .. ")"
     end
     if hasCoalListed==false then
-        return "shared inventory lists no " .. COAL_BLOCK .. "; add coal blocks; " .. seen .. kept
+        return "shared inventory lists no recognised fuel; add coal blocks or other fuel; " .. seen .. kept
     end
-    return "no " .. COAL_BLOCK .. " reached by direct suck; " .. seen .. kept
-        .. ". suck takes items in the storage's own extraction order and cannot select coal,"
-        .. " so other items ahead of it can block coal the GUI shows; use a fuel-only inventory"
+    return "no burnable fuel reached by direct suck; " .. seen .. kept
+        .. ". suck takes items in the storage's own extraction order and cannot select fuel,"
+        .. " so other items ahead of it can block fuel the GUI shows; use a fuel-only inventory"
         .. " or a separate fuel side"
 end
 

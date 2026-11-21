@@ -1,6 +1,6 @@
 # Turtle quarry and wireless dashboard
 
-`chunk_dig.lua` digs a square, measured in chunks, from the layer below the turtle down to bedrock. By default one stationary inventory behind the starting position receives mined cargo and supplies coal blocks. When cargo needs unloading or fuel runs low, the turtle goes home along a route through blocks it has already cleared. After servicing, it returns to the exact cell and heading it left and carries on.
+`chunk_dig.lua` digs a square, measured in chunks, from the layer below the turtle down to bedrock. By default one stationary inventory behind the starting position receives mined cargo and supplies fuel. When cargo needs unloading or fuel runs low, the turtle goes home along a route through blocks it has already cleared. After servicing, it returns to the exact cell and heading it left and carries on.
 
 `turtle_wireless_dash.lua` shows every quarry turtle broadcasting on `turtle_quarry_v1`. You don't configure a turtle ID.
 
@@ -21,7 +21,7 @@ local FUEL_SIDE   = "back"
 
 ### Shared storage, direct service
 
-Put one storage block immediately behind the turtle at home, for example a Sophisticated Storage barrel with a Compacting Upgrade, and stock it with `minecraft:coal_block`. Cargo goes in with `turtle.drop()` and fuel comes out with `turtle.suck()` (`dropUp`/`suckUp` if the storage is above home). No wired modem, keepalive computer, `getNameLocal`, `getNamesRemote`, or `pushItems` is needed, and nothing has to be above home. A wireless or Ender modem upgrade is still used for dashboard telemetry, and GPS stays optional ([turtle API](https://tweaked.cc/module/turtle.html)).
+Put one storage block immediately behind the turtle at home, for example a Sophisticated Storage barrel with a Compacting Upgrade, and stock it with fuel. Coal blocks are best (800 each), but any item the turtle can burn works. Cargo goes in with `turtle.drop()` and fuel comes out with `turtle.suck()` (`dropUp`/`suckUp` if the storage is above home). No wired modem, keepalive computer, `getNameLocal`, `getNamesRemote`, or `pushItems` is needed, and nothing has to be above home. A wireless or Ender modem upgrade is still used for dashboard telemetry, and GPS stays optional ([turtle API](https://tweaked.cc/module/turtle.html)).
 
 CC:Tweaked must report the generic `inventory` type on the turtle-facing side, and that side must accept cargo and allow extraction. Before every drop or suck the turtle checks that side, so missing storage never drops items into the world or picks up loose items.
 
@@ -37,24 +37,25 @@ On `resume`, shared base service turns in place with the journaled turn logic to
 
 #### How fuel intake works
 
-`turtle.suck` cannot choose a source slot or ask for coal. The storage decides which stack comes out. So each fuel intake is one bounded attempt:
+`turtle.suck` cannot choose a source slot or ask for fuel. The storage decides which stack comes out. So each fuel intake is one bounded attempt:
 
 1. The turtle records its inventory, then makes up to `INTAKE_PULLS` (4) pulls of up to 64 items, each into an empty slot. It counts what actually arrived.
-2. Every received item is inspected. Only names in `INTAKE_FUEL` are burned, which is just `minecraft:coal_block`. Mined coal or other combustible cargo is never burned from the storage.
-3. Rejected items and any unburned surplus coal stay in the turtle until the pulls end, so the same stack is not drawn again. Then they are dropped back. Anything the storage refuses stays in the turtle as cargo and is named in the status detail. Nothing is discarded.
-4. If no coal block arrived, the turtle reports `waiting_fuel` with what it pulled, and waits `INTAKE_RETRY_SECONDS` (60) before trying again, sooner if the storage listing changes. It stays responsive and keeps sending telemetry. It never runs a tight suck-and-return loop.
+2. Every received item is inspected. Anything `turtle.refuel(0)` accepts is burned: coal blocks, coal, charcoal, lava buckets (the empty bucket goes back), blaze rods, wood, and modded fuels. Items listed in `FUEL_EXCLUDE` at the top of the script are never burned, for example `local FUEL_EXCLUDE = {["minecraft:oak_log"]=true}`. The list is empty by default, so with a mixed barrel any burnable cargo in it, including mined coal or wood, can be used as fuel.
+   Fuel is burned one item at a time, only while the item's fuel value fits in the tank or the turtle still needs it for the trip. Values for coal, charcoal, coal blocks, lava buckets and blaze rods are known. Other fuels are learned from their first burn, and a fuel with an unknown value is only burned while the tank has at least 800 room or the trip needs it.
+3. Rejected items and any unburned surplus fuel stay in the turtle until the pulls end, so the same stack is not drawn again. Then they are dropped back. Anything the storage refuses stays in the turtle as cargo and is named in the status detail. Nothing is discarded.
+4. If no fuel arrived, the turtle reports `waiting_fuel` with what it pulled, and waits `INTAKE_RETRY_SECONDS` (60) before trying again, sooner if the storage listing changes. It stays responsive and keeps sending telemetry. It never runs a tight suck-and-return loop.
 
-The pull count is checkpointed before each pull. After a reboot mid-intake, the turtle inspects its live inventory against the recorded snapshot. It burns received coal blocks, returns the rest, and never unloads unprocessed fuel as cargo or pulls past the bound. Slot 1 is reselected after every temporary selection.
+The pull count is checkpointed before each pull. After a reboot mid-intake, the turtle inspects its live inventory against the recorded snapshot. It burns received fuel, returns the rest, and never unloads unprocessed fuel as cargo or pulls past the bound. Slot 1 is reselected after every temporary selection.
 
 #### Limitation: extraction order
 
-In a mixed inventory, coal the GUI shows can be unreachable. If more than `INTAKE_PULLS` other stacks come out first, the turtle never reaches the coal. Listing the inventory does not help, because `suck` cannot select a listed item. A compacting or sorting barrel may also expose stacks in an order that differs from the GUI. When this happens, `waiting_fuel` says that no coal block was reached by direct suck and lists what was pulled. Reliable options:
+In a mixed inventory, fuel the GUI shows can be unreachable. If more than `INTAKE_PULLS` stacks of non-fuel come out first, the turtle never reaches the fuel. Listing the inventory does not help, because `suck` cannot select a listed item. A compacting or sorting barrel may also expose stacks in an order that differs from the GUI. When this happens, `waiting_fuel` says that no burnable fuel was reached by direct suck and lists what was pulled. Reliable options:
 
-- keep coal blocks in the first extracted slot and mined cargo after them
+- keep fuel in the first extracted slot and mined cargo after them
 - use a fuel-only inventory on a different side (separate mode, below)
-- hand coal blocks to the stopped turtle and resume
+- hand fuel to the stopped turtle and resume
 
-If the turtle is full of cargo and the storage refuses it, the turtle tries one intake to burn coal and free space. Then it waits with `waiting_output` and keeps the cargo. With no empty turtle slot for the intake, it reports that too. Disable any voiding behavior on the storage, and do not let other automation rearrange it while the turtle is servicing.
+If the turtle is full of cargo and the storage refuses it, the turtle tries one intake to burn fuel and free space. Then it waits with `waiting_output` and keeps the cargo. With no empty turtle slot for the intake, it reports that too. Disable any voiding behavior on the storage, and do not let other automation rearrange it while the turtle is servicing.
 
 ### Other placements and separate inventories
 
@@ -160,8 +161,8 @@ shell.execute("/chunk_dig", "auto")
 - Slot 1 stays selected while mining and idle. Inventory work temporarily selects other slots for unloading, compacting partial stacks, and burning carried fuel. Slot 1 is selected again afterwards, including after errors.
 - All 16 slots hold cargo. No slot is reserved, and no portable chest is used.
 - Before every dig the turtle makes sure it has an empty slot. If none is free, it first merges partial stacks of the same item. If every slot is still occupied, it goes home with the status detail `no empty cargo slot`.
-- Shared-inventory fuel intake uses empty slots as a temporary buffer (a full turtle can free one by burning a carried coal-block stack). The slots are not reserved. Received coal blocks are burned with `turtle.refuel(1)` one at a time, and everything else goes back before unloading resumes. See [How fuel intake works](#how-fuel-intake-works).
-- Fuel already in the inventory (for example mined coal) can be burned before making a trip just for fuel. The turtle selects that slot, burns one item at a time only until the fuel need is met, and reselects slot 1. Any remaining coal is not hoarded and is unloaded with the rest of the cargo.
+- Shared-inventory fuel intake uses empty slots as a temporary buffer (a full turtle can free one by burning a carried coal-block stack). The slots are not reserved. Received fuel is burned with `turtle.refuel(1)` one item at a time, and everything else goes back before unloading resumes. See [How fuel intake works](#how-fuel-intake-works).
+- Fuel already in the inventory (for example mined coal) can be burned, except items in `FUEL_EXCLUDE`, before making a trip just for fuel. The turtle selects that slot, burns one item at a time only until the fuel need is met, and reselects slot 1. Any remaining coal is not hoarded and is unloaded with the rest of the cargo.
 - Anything you put in the turtle before starting is unloaded into the output barrel at startup. The exception is fuel burned to reach the starting fuel requirement.
 
 ## Fuel budgeting
@@ -189,7 +190,7 @@ The turtle keeps broadcasting telemetry while waiting.
 | Status | Meaning | What happens |
 | --- | --- | --- |
 | `waiting_output` | Adjacent storage is unverified, full, or rejecting cargo. The detail also says why fuel could not free space. | Stays home with remaining cargo. Make room or fix insertion access; the turtle retries every `RETRY_SECONDS`. |
-| `waiting_fuel` | Not enough fuel for departure, and the bounded direct intake did not reach a coal block. The detail lists what was pulled and why, including the extraction-order limitation. | Stays home and retries after `INTAKE_RETRY_SECONDS` or when the storage contents change. Put coal blocks first in extraction order, use a fuel-only inventory, or supply coal blocks directly to the turtle. |
+| `waiting_fuel` | Not enough fuel for departure, and the bounded direct intake did not reach any burnable fuel. The detail lists what was pulled and why, including the extraction-order limitation. | Stays home and retries after `INTAKE_RETRY_SECONDS` or when the storage contents change. Put fuel first in extraction order, use a fuel-only inventory, or supply fuel directly to the turtle. |
 | `blocked` | A cleared route cell is occupied by something it may not dig, or a mob or entity won't move. | Retries every `RETRY_SECONDS`. |
 | `waiting_turtle` | Another turtle occupies the pending action's front, up, or down target. The dashboard shows the blocked direction and target. | Waits 60 seconds without moving, turning, digging, attacking, or advancing the checkpoint. It rechecks the same target and repeats if occupied. After reboot it rechecks before retrying the saved action. |
 | `error` | Separate-mode base inventories missing at start, round trip too large for the fuel limit, or another execution error. | Does not continue mining. Fix the reported issue before resuming. |
@@ -257,7 +258,7 @@ Use the displayed generation in place of `123`. Use `before` only if the turtle 
 - **Action journal:** Before every move or turn the script publishes the original pose, candidate next pose, fuel observation and checkpoint generation. It keeps that intent until the result is committed. The motion and the execution step that receives its result are recovered together, including a move into the next layer.
 - **Moves:** An anchored job compares a fresh GPS fix with the two candidate positions. Without an anchor, an ordinary interruption with fuel enabled uses exactly one unit of fuel consumed versus no change. The [CC:Tweaked maintainer explains why ordinary chunk unload cannot split teleport and fuel deduction](https://github.com/cc-tweaked/CC-Tweaked/issues/1364); the [movement implementation](https://raw.githubusercontent.com/cc-tweaked/CC-Tweaked/mc-1.21.x/projects/common/src/main/java/dan200/computercraft/shared/turtle/core/TurtleMoveCommand.java) deducts one unit only after teleport succeeds. This inference assumes stock movement, no external fuel changes, and no independent world rollback. Unlimited fuel without GPS or an unexpected delta requires verification.
 - **Turns:** GPS locates the turtle but does not report its facing. Stock turtle turns cost no fuel ([turtle API](https://tweaked.cc/module/turtle.html)). If power is lost after a turn is journaled but before its result is committed, the turtle stops for manual verification, even with GPS. It does not make a test move or assume a turn happened. An already-committed turn does not need this step.
-- **Inventory:** On reboot the live inventory and the persisted temporary fuel-buffer slot determine what is left to unload or refuel. A coal block delivered just before shutdown is burned on reboot before another delivery or unload; a partial unload continues from the slots that still contain cargo. Slot 1 is selected first on startup and restored after temporary selections.
+- **Inventory:** On reboot the live inventory and the saved intake snapshot determine what is left to unload, burn, or return. Fuel received just before shutdown is burned on reboot before another pull or unload; a partial unload continues from the slots that still contain cargo. Slot 1 is selected first on startup and restored after temporary selections.
 - **Limits:** The turtle filesystem and Minecraft world are not one transaction (see the [CC:Tweaked persistence discussion](https://github.com/cc-tweaked/CC-Tweaked/issues/535)). Don't manually relocate or turn the turtle, change its fuel buffer while a motion is unresolved, or restore its files separately from the world. An arbitrary server crash, world rollback, copied files, or changed terrain can invalidate a checkpoint. Leave room on the turtle filesystem for two checkpoints plus a staged write; larger footprints and long detours use more space.
 
 ## Archive or start a different job
@@ -419,4 +420,4 @@ The harness checks the existing quarry behavior and abandons the Lua coroutine a
 
 To check your installed build, put a spare turtle in front of a stopped turtle and run `lua`, then `local ok,b=turtle.inspect(); print(ok,textutils.serialize(b))`. Repeat with both turtle types; the result reports the block ID and any inspectable tags. For an in-game collision smoke test, use a disposable quarry and place a spare turtle in the next front/up/down cell before resuming. Leave one through two checks and remove another during a pause. Check that the display stays on `WAITING TURTLE` until the next recheck, then the quarry continues without relocating the mining turtle.
 
-For an in-game smoke test, use a sacrificial one-chunk job. Start with low fuel, non-fuel items before the coal in the shared inventory, and some cargo in the turtle. Check that the cargo is deposited, only coal blocks are burned, and the other pulled items go back. Empty mined output as needed. Travel far enough to unload the turtle naturally, return, and check `chunk_dig status` or the dashboard.
+For an in-game smoke test, use a sacrificial one-chunk job. Start with low fuel, non-fuel items before the coal in the shared inventory, and some cargo in the turtle. Check that the cargo is deposited, only burnable fuel (minus anything in `FUEL_EXCLUDE`) is burned, and the other pulled items go back. Empty mined output as needed. Travel far enough to unload the turtle naturally, return, and check `chunk_dig status` or the dashboard.

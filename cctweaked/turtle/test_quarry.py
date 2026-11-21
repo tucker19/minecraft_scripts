@@ -217,7 +217,8 @@ function launch(f,...)
     return what,event
 end
 
-local FUEL_VALUE = {["minecraft:coal_block"] = 800, ["minecraft:coal"] = 80}
+local FUEL_VALUE = {["minecraft:coal_block"] = 800, ["minecraft:coal"] = 80,
+    ["minecraft:lava_bucket"] = 1000, ["test:log"] = 300}
 local function key(x, y, z) return x .. "," .. y .. "," .. z end
 local function v(msg) violations[#violations + 1] = msg end
 
@@ -852,6 +853,7 @@ turtle = {
         end
         s.count = s.count - k
         if s.count == 0 then slots[selected] = nil end
+        if s.name == "minecraft:lava_bucket" then slots[selected] = {name = "minecraft:bucket", count = k} end
         fault("after_refuel")
         return true
     end,
@@ -967,6 +969,10 @@ class Simulation:
             assert "local MAX_FIND_DEPTH = 384" in code
             code = code.replace("local MAX_FIND_DEPTH = 384",
                                 f"local MAX_FIND_DEPTH = {opts['maxFind']}")
+        if opts.get("fuelExclude"):
+            assert "local FUEL_EXCLUDE = {}" in code
+            code = code.replace("local FUEL_EXCLUDE = {}", "local FUEL_EXCLUDE = {%s}" % ", ".join(
+                f'["{name}"]=true' for name in opts["fuelExclude"]))
         # A fresh Lua closure per invocation, rather than repeatedly calling
         # a saved execution stack. The mocked world/FS outlive each process.
         self.code = code
@@ -1348,6 +1354,38 @@ def shared_coal_mixed_with_cargo_is_reached_and_cargo_returned():
 
 
 @test
+def shared_burns_any_fuel_type_and_returns_the_rest():
+    # Plain coal, a lava bucket and a modded fuel the script has no table
+    # value for all count. The empty bucket and unneeded fuel go back.
+    items = [(1, "test:junk", 64), (2, "minecraft:coal", 20),
+             (3, "minecraft:lava_bucket", 1), (4, "test:log", 10)]
+    sim = Simulation(fuelSide="back", fuelStock=0, limit=4000, barrelItems=items,
+                     cuts=["phase:mining"])
+    assert sim.start()[0] == "POWER_CUT"
+    r = sim.results()
+    # 20 coal (1600) + lava (1000) + 4 logs (1200); a fifth log would overflow.
+    assert r["fuel"] + r["moves"] == 3800, r["fuel"]
+    assert r["sharedSucks"] == 4 and r["wastedFuel"] == 0
+    for name, n in [("test:junk", 64), ("minecraft:bucket", 1), ("test:log", 6),
+                    ("minecraft:coal", 0), ("minecraft:lava_bucket", 0)]:
+        assert sim.g.barrel_count(name) == n, (name, sim.g.barrel_count(name))
+    assert sim.g.inv_count("minecraft:bucket") == sim.g.inv_count("test:log") == 0
+    check_no_wired(r)
+
+
+@test
+def shared_fuel_exclude_list_is_never_burned():
+    sim = Simulation(fuelSide="back", fuelStock=0, limit=4000, fuelExclude=["test:log"],
+                     barrelItems=[(1, "test:log", 10)], startItems=[("test:log", 3)],
+                     stopStatus="waiting_fuel")
+    assert sim.start()[0] == "TEST_END"
+    r = sim.results()
+    assert r["last"]["status"] == "waiting_fuel" and r["fuel"] == 0
+    assert sim.g.barrel_count("test:log") == 13 and r["invItems"] == 0
+    check_no_wired(r)
+
+
+@test
 def shared_inaccessible_fuel_waits_with_extraction_order_explanation():
     junk = [(i, f"test:junk_{i}", 64) for i in range(1, 6)]
     sim = Simulation(fuelSide="back", fuelStock=0, barrelItems=junk + [(6, COAL, 64)],
@@ -1356,7 +1394,7 @@ def shared_inaccessible_fuel_waits_with_extraction_order_explanation():
     r = sim.results()
     detail = r["last"]["detail"]
     assert r["last"]["status"] == "waiting_fuel"
-    assert "no minecraft:coal_block reached by direct suck" in detail, detail
+    assert "no burnable fuel reached by direct suck" in detail, detail
     assert "extraction order" in detail and "fuel-only inventory" in detail
     assert r["sharedSucks"] == 4 and r["fuelBurnsFromBase"] == 0 and r["fuel"] == 0
     # Everything pulled went back; the coal was never reached, never lost.
@@ -1374,7 +1412,7 @@ def shared_repeated_nonfuel_extraction_is_bounded_and_slow():
     assert sim.start()[0] == "TEST_END"
     r = sim.results()
     assert r["last"]["status"] == "waiting_fuel"
-    assert "lists no minecraft:coal_block" in r["last"]["detail"], r["last"]["detail"]
+    assert "lists no recognised fuel" in r["last"]["detail"], r["last"]["detail"]
     # Each attempt is at most INTAKE_PULLS sucks (here 1 hit + 1 empty),
     # then a 60 second hold: never a tight suck/return loop.
     assert 4 <= r["sharedSucks"] <= 2 * (600 // 60 + 1), r["sharedSucks"]
