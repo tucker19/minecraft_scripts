@@ -43,6 +43,7 @@ local outputItems, outputTotal = {}, 0
 local fuelInv = {}
 local shared, barrel = O.outputSide==O.fuelSide, {}
 local barrelSize, wirePushes, blindSucks, wrongPushes = O.barrelSize or 27, 0,0,0
+local sharedSucks, suckedItems = 0, {}
 local BLOCK, BARREL, TARGET = "minecraft:coal_block", "modded:item_storage_9", "local_endpoint"
 local barrelRemoved, pulledFrom, pushedInto = {}, {}, {}
 local wireAttempts, wireLists = 0,0
@@ -173,6 +174,21 @@ function base_heading_fixture(h)
     for i=1,#payload do a=(a+payload:byte(i))%65521; b=(b+a)%65521 end
     files[saveDir .. "/" .. r.seq%2]=("QUARRY 1 state %.0f\n"):format(a*65536+b) .. payload
 end
+-- Rewrite the waiting checkpoint as the wired-dock version saved it:
+-- dock-name metadata plus a pending one-block fuel buffer slot.
+function legacy_shared_fixture(slot)
+    local r=assert(latest_record())
+    local t=r.job.tasks[#r.job.tasks]
+    assert(t.kind=="base" and not fs.exists(saveDir .. "/action"))
+    r.job.barrel="minecraft:barrel_0"
+    t.sharedFuelSlot=slot
+    t.intake=nil
+    slots[slot]={name="minecraft:coal_block",count=1}
+    local payload=textutils.serialize(r)
+    local a,b=1,0
+    for i=1,#payload do a=(a+payload:byte(i))%65521; b=(b+a)%65521 end
+    files[saveDir .. "/" .. r.seq%2]=("QUARRY 1 state %.0f\n"):format(a*65536+b) .. payload
+end
 function corrupt_latest()
     local r=latest_record()
     files[saveDir .. "/" .. r.seq%2]="QUARRY 1 state 0\n{broken"
@@ -219,7 +235,8 @@ local function barrelStock(count)
 end
 if shared then
     if not O.noOutput then addStorage(O.outputSide,"shared") end
-    addStorage(O.outputSide=="top" and "front" or "top","dock")
+    -- No wired dock by default: direct service must not need one.
+    if O.dock then addStorage(O.outputSide=="top" and "front" or "top","dock") end
     for _,s in ipairs(O.barrelItems or {}) do barrel[s[1]]={name=s[2],count=s[3]} end
     if O.fuelStock>0 then barrelStock(O.fuelStock) end
 else
@@ -232,8 +249,23 @@ end
 function enable_shared()
     shared=true
     addStorage("back","shared")
-    addStorage("top","dock")
     barrelStock(64)
+end
+function inv_count(name)
+    local n=0
+    for i=1,16 do if slots[i] and slots[i].name==name then n=n+slots[i].count end end
+    return n
+end
+function set_barrel(i,name,count) barrel[i]={name=name,count=count} end
+function barrel_total()
+    local n=0
+    for _,d in pairs(barrel) do n=n+d.count end
+    return n
+end
+function barrel_count(name)
+    local n=0
+    for _,d in pairs(barrel) do if d.name==name then n=n+d.count end end
+    return n
 end
 function drain_barrel()
     for i,d in pairs(barrel) do
@@ -478,6 +510,15 @@ local function drop(dir, count)
     local n = math.min(count or s.count, s.count)
     if kind=="shared" then
         if O.dropFails then return false,"insertion denied" end
+        for _,name in ipairs(O.refuseNames or {}) do
+            if name==s.name then return false,"No space for items" end
+        end
+        if O.barrelCap then
+            local total=0
+            for _,d in pairs(barrel) do total=total+d.count end
+            n=math.min(n,O.barrelCap-total)
+            if n<=0 then return false,"No space for items" end
+        end
         local moved=0
         for pass=1,2 do
             for i=1,barrelSize do
@@ -517,7 +558,32 @@ local function suck(dir, count)
     fault("before_suck")
     tick()
     local kind = invAt(dir)
-    if shared then blindSucks=blindSucks+1; v("native suck used in shared mode"); return false end
+    if not kind then v("suck with no adjacent inventory (would collect world items)") end
+    if kind=="shared" then
+        -- Direct suck: the storage decides what comes out (first stack in
+        -- slot order here); the caller cannot pick a slot or an item.
+        sharedSucks=sharedSucks+1
+        if O.suckFails then return false,"extraction denied" end
+        for i=1,barrelSize do
+            local d=barrel[i]
+            if d then
+                local n=math.min(count or 64,d.count,64)
+                d.count=d.count-n
+                if d.count==0 then barrel[i]=nil end
+                suckedItems[d.name]=(suckedItems[d.name] or 0)+n
+                insert(d.name,n)
+                if O.fillAfterSuck then
+                    local f=O.fillAfterSuck; O.fillAfterSuck=nil
+                    for j=1,barrelSize do
+                        if not barrel[j] then barrel[j]={name=f[1],count=f[2]}; break end
+                    end
+                end
+                fault("after_suck")
+                return true
+            end
+        end
+        return false,"No items to take"
+    end
     if kind ~= "fuel" then return false, "No items to take" end
     for i, st in ipairs(fuelInv) do
         if st.count > 0 then
@@ -648,6 +714,7 @@ end
 sleep = function(n)
     tick(n)
     fault("sleep")
+    if O.endAt and T >= O.endAt then coroutine.yield("TEST_END") end
     if last and (last.status == "complete" or last.status == "error"
         or last.status == "stopped" or last.status == O.stopStatus)
     then
@@ -678,6 +745,16 @@ peripheral = {
             and (k=="shared" or k=="output" or k=="fuel")
     end,
     wrap = function(side) return wrapSide(side) end,
+    call = function(side,method,...)
+        local k=kindOnSide(side)
+        if method=="list" and k=="shared" and not O.noOutputCapability then
+            tick()
+            local out={}
+            for i,d in pairs(barrel) do out[i]={name=d.name,count=d.count} end
+            return out
+        end
+        error("No peripheral attached")
+    end,
 }
 rednet = {
     isOpen = function() return true end,
@@ -851,6 +928,7 @@ function results()
         outputCoal = outputItems["minecraft:coal"] or 0,
         cutCount = cutIndex-1, printed = printed, prompts = prompts, firstDigY = firstDigY,
         wirePushes=wirePushes, blindSucks=blindSucks, wrongPushes=wrongPushes,
+        sharedSucks=sharedSucks, suckedItems=suckedItems,
         wireAttempts=wireAttempts, wireLists=wireLists,
         barrel=barrel, barrelRemoved=barrelRemoved, pulledFrom=pulledFrom, pushedInto=pushedInto,
     }
@@ -1165,7 +1243,8 @@ def shared_base_entry_and_reboot_from_every_heading():
         assert r["heading"] == 2 and r["outputMined"] == 3 and r["invItems"] == 0
         assert sim.command(startup=True)[0] == "POWER_CUT"
         r = sim.results()
-        assert r["heading"] == 0 and r["wirePushes"] == 2 and r["fuel"] == 1600
+        assert r["heading"] == 0 and r["fuelBurnsFromBase"] == 2 and r["fuel"] == 1600
+        assert r["sharedSucks"] == 1 and r["wireAttempts"] == r["wireLists"] == 0
         assert r["outputMined"] == 3 and r["selected"] == 1 and not r["violations"]
         assert "recovery_required" not in r["statuses"]
 
@@ -1210,89 +1289,158 @@ def shared_base_interrupted_uncommitted_turn_never_guesses_heading():
     assert sim.g.latest_record()["job"]["pos"]["h"] == 2 and not r["violations"]
 
 
+COAL = "minecraft:coal_block"
+
+
+def check_no_wired(r):
+    assert r["wireAttempts"] == r["wireLists"] == r["wirePushes"] == 0
+    assert not r["violations"], r["violations"][:5]
+
+
 @test
-def shared_top_storage_faces_home_front_for_its_wired_dock():
+def shared_direct_service_needs_no_top_peripheral():
+    # Back/back shared storage with nothing at all above home: cargo is
+    # unloaded with drop() and coal drawn with suck().
+    sim = Simulation(fuelSide="back", limit=1600, barrelSize=400, manyItems=True)
+    sim.start()
+    r = check_complete(sim.results(), "direct shared back/back")
+    check_no_wired(r)
+    assert r["sharedSucks"] > 0 and r["fuelBurnsFromBase"] > 0
+    assert sim.g.barrel_count(COAL) == 64 - r["fuelBurnsFromBase"]
+    assert r["minedItems"] == sim.g.barrel_total() - sim.g.barrel_count(COAL)
+    assert sim.lua.eval('peripheral.getType("top")') is None
+
+
+@test
+def shared_top_storage_uses_drop_up_and_suck_up_without_turning():
     sim = Simulation(outputSide="top", fuelSide="top", limit=1600, fuelStock=2,
-                     maskUpgradeSides=True, noOutputCapability=True,
-                     stopStatus="waiting_output", cuts=[], startItems=[("test:carried", 3)])
+                     stopStatus="waiting_output", noOutputCapability=True, cuts=[],
+                     startItems=[("test:carried", 3)])
     assert sim.start()[0] == "TEST_END"
     sim.g.base_heading_fixture(3)
     sim.g.OPTIONS.noOutputCapability = False
-    sim.g.OPTIONS.cuts[1] = "before_wire_push"
+    sim.g.OPTIONS.cuts[1] = "after_suck"
     sim.g.OPTIONS.cuts[2] = "before_dig"
     assert sim.command(startup=True)[0] == "POWER_CUT"
-    assert sim.results()["heading"] == 0 and sim.results()["outputMined"] == 3
+    r = sim.results()
+    # Top storage needs no turn; cargo already went up, coal came down.
+    assert r["heading"] == 3 and r["outputMined"] == 3 and r["sharedSucks"] == 1
     assert sim.command(startup=True)[0] == "POWER_CUT"
     r = sim.results()
-    assert r["fuel"] == 1600 and r["wirePushes"] == 2 and not r["violations"]
+    assert r["fuel"] == 1600 and r["fuelBurnsFromBase"] == 2 and r["heading"] == 0
+    assert r["sharedSucks"] == 1 and r["invItems"] == 0
+    check_no_wired(r)
 
 
 @test
-def shared_slot_selective_transfers_survive_restarts():
-    # Sparse mixed barrel: existing cargo and a larger coal stack both
-    # precede the one-block stack. The first pull must select slot 17.
-    cuts = ["before_drop", "after_drop", "before_wire_push",
-            "after_wire_push", "before_refuel", "after_refuel"]
-    sim = Simulation(fuelSide="back", cuts=cuts, fuelStock=0, manyItems=True,
-                     startItems=[("test:startup_cargo", 64)],
-                     barrelSize=80,  # isolate quarry coverage from 27-slot capacity
-                     barrelItems=[(1, "test:untouched", 62), (12, "minecraft:coal_block", 63),
-                                  (17, "minecraft:coal_block", 1)])
-    r, manual = recover(sim, len(cuts))
-    assert not manual and r["cutCount"] == len(cuts)
-    assert r["pulledFrom"][1] == 17 and r["pushedInto"][1] == 1
-    assert r["barrel"][1]["name"] == "test:untouched" and r["barrel"][1]["count"] == 62
-    assert r["fuelBurnsFromBase"] == r["wirePushes"] and not r["blindSucks"]
-    assert r["fuel"] + r["moves"] == 800 * r["wirePushes"]
-    assert r["minedItems"] + 64 == r["outputMined"]
-    assert r["maxUsed"] == 16 and r["resumeChecks"] > 0
+def shared_coal_mixed_with_cargo_is_reached_and_cargo_returned():
+    sim = Simulation(fuelSide="back", fuelStock=0, limit=1600, barrelSize=400,
+                     barrelItems=[(1, "test:cobble", 64), (2, "test:dirt", 10), (3, COAL, 20)])
+    sim.start()
+    r = check_complete(sim.results(), "mixed shared barrel")
+    check_no_wired(r)
+    # Nonfuel extracted ahead of coal is inspected, never burned, and
+    # put back; only explicitly allowed coal blocks were consumed.
+    assert sim.g.barrel_count("test:cobble") == 64 and sim.g.barrel_count("test:dirt") == 10
+    assert r["fuelBurnsFromBase"] == 20 - sim.g.barrel_count(COAL)
+    assert r["suckedItems"]["test:cobble"] >= 64 and r["fuel"] + r["moves"] == 800 * r["fuelBurnsFromBase"]
+    assert r["minedItems"] + 74 + sim.g.barrel_count(COAL) == sim.g.barrel_total()
 
 
 @test
-def shared_full_barrel_burns_carried_coal_and_uses_another_buffer_slot():
-    coal = "minecraft:coal_block"
-    sim = Simulation(fuelSide="back", fuel=159, limit=1760, fuelStock=0,
-                     barrelItems=[(1, "test:keep", 64), (2, coal, 1)],
-                     barrelSize=2, startItems=[("test:carried", 3), (coal, 1)],
-                     cuts=["after_wire_push", "phase:mining"])
-    assert sim.start()[0] == "POWER_CUT"
-    before = sim.results()
-    assert before["fuel"] == 959 and before["pushedInto"][1] == 2
-    assert before["outputMined"] == 0 and before["barrel"][2] is None
-    assert sim.command(startup=True)[0] == "POWER_CUT"
+def shared_inaccessible_fuel_waits_with_extraction_order_explanation():
+    junk = [(i, f"test:junk_{i}", 64) for i in range(1, 6)]
+    sim = Simulation(fuelSide="back", fuelStock=0, barrelItems=junk + [(6, COAL, 64)],
+                     startItems=[("test:carried", 2)], stopStatus="waiting_fuel")
+    assert sim.start()[0] == "TEST_END"
     r = sim.results()
-    assert r["fuel"] + r["moves"] == 1759 and r["outputMined"] == 3
-    assert r["fuelBurnsFromBase"] == 2 and r["wirePushes"] == 1
-    assert r["barrel"][1]["count"] == 64 and r["selected"] == 1 and not r["violations"]
+    detail = r["last"]["detail"]
+    assert r["last"]["status"] == "waiting_fuel"
+    assert "no minecraft:coal_block reached by direct suck" in detail, detail
+    assert "extraction order" in detail and "fuel-only inventory" in detail
+    assert r["sharedSucks"] == 4 and r["fuelBurnsFromBase"] == 0 and r["fuel"] == 0
+    # Everything pulled went back; the coal was never reached, never lost.
+    for _, name, n in junk:
+        assert sim.g.barrel_count(name) == n
+    assert sim.g.barrel_count(COAL) == 64 and sim.g.barrel_count("test:carried") == 2
+    assert r["invItems"] == r["lost"] == r["moves"] == 0 and r["selected"] == 1
+    check_no_wired(r)
+
+
+@test
+def shared_repeated_nonfuel_extraction_is_bounded_and_slow():
+    sim = Simulation(fuelSide="back", fuelStock=0, barrelItems=[(1, "test:junk", 64)],
+                     stopStatus="", endAt=600)
+    assert sim.start()[0] == "TEST_END"
+    r = sim.results()
+    assert r["last"]["status"] == "waiting_fuel"
+    assert "lists no minecraft:coal_block" in r["last"]["detail"], r["last"]["detail"]
+    # Each attempt is at most INTAKE_PULLS sucks (here 1 hit + 1 empty),
+    # then a 60 second hold: never a tight suck/return loop.
+    assert 4 <= r["sharedSucks"] <= 2 * (600 // 60 + 1), r["sharedSucks"]
+    assert sim.g.barrel_count("test:junk") == 64 and r["invItems"] == r["lost"] == 0
+    assert r["suckedItems"]["test:junk"] == 64 * (r["sharedSucks"] // 2)
+    check_no_wired(r)
+    # Adding coal later is picked up and the job finishes.
+    sim.g.OPTIONS.endAt = None
+    sim.g.set_barrel(2, COAL, 64)
+    assert sim.command(startup=True)[0] == "TEST_END"
+    r = check_complete(sim.results(), "coal added later")
+    assert sim.g.barrel_count("test:junk") == 64
+
+
+@test
+def shared_empty_storage_reports_waiting_fuel():
+    r = run(fuelSide="back", fuelStock=0, stopStatus="waiting_fuel")
+    assert r["last"]["status"] == "waiting_fuel"
+    assert "gave no items" in r["last"]["detail"], r["last"]["detail"]
+    assert r["sharedSucks"] == 1 and r["moves"] == 0
+    check_no_wired(r)
 
 
 @test
 def shared_full_barrel_frees_a_slot_by_burning_fuel():
     sim = Simulation(fuelSide="back", fuel=0, limit=1600, fuelStock=0,
-                     barrelItems=[(1, "test:keep", 64), (2, "minecraft:coal_block", 1)],
-                     barrelSize=2, startItems=[("test:carried", 3)],
-                     cuts=["after_wire_push", "phase:mining"])
+                     barrelItems=[(1, COAL, 2), (2, "test:keep", 64)],
+                     barrelSize=2, startItems=[("test:carried", 3)], cuts=["phase:mining"])
     assert sim.start()[0] == "POWER_CUT"
-    assert sim.results()["pushedInto"][1] == 2
-    assert sim.command(startup=True)[0] == "POWER_CUT"
     r = sim.results()
-    assert r["outputMined"] == 3 and r["fuel"] + r["moves"] == 800 and r["wirePushes"] == 1
-    assert r["barrel"][1]["count"] == 64 and r["barrel"][2]["name"] == "test:carried"
-    assert r["selected"] == 1 and not r["violations"]
+    assert r["outputMined"] == 3 and r["fuel"] + r["moves"] == 1600 and r["fuelBurnsFromBase"] == 2
+    assert r["barrel"][2]["count"] == 64 and r["barrel"][1]["name"] == "test:carried"
+    assert sim.g.inv_count("test:carried") == 0 and r["selected"] == 1
+    check_no_wired(r)
 
 
 @test
-def shared_full_turtle_can_burn_a_whole_stack_to_open_a_buffer():
-    sim = Simulation(fuelSide="back", fuel=200, limit=1800, fuelStock=0,
-                     barrelItems=[(1, "test:keep", 64), (2, "minecraft:coal_block", 64)],
-                     barrelSize=2, cuts=["after_wire_push"],
-                     startItems=[(f"test:carried_{i}", 1) for i in range(15)] +
-                                [("minecraft:coal_block", 1)])
-    assert sim.start()[0] == "POWER_CUT"
-    r = sim.results()
-    assert r["fuel"] == 1000 and r["pushedInto"][1] == 16
-    assert r["barrel"][2]["count"] == 63 and r["invItems"] == 16
-    assert r["outputMined"] == r["moves"] == 0 and not r["violations"]
+def shared_full_or_rejecting_storage_retains_cargo():
+    full = [(i, f"test:full_{i}", 64) for i in range(1, 28)]
+    for opts, detail in [
+        (dict(barrelItems=full), "cargo retained"),
+        (dict(dropFails=True), "insertion denied"),
+        (dict(fuel="unlimited", barrelItems=full), "cargo retained"),
+        (dict(barrelItems=full, startItems=[(f"test:carried_{i}", 1) for i in range(16)]),
+         "no temporary slot"),
+    ]:
+        opts.setdefault("startItems", [("test:carried", 3)])
+        s = Simulation(fuelSide="back", fuelStock=0, stopStatus="waiting_output", **opts)
+        s.start()
+        r = s.results()
+        sim_count = lambda _r, name: s.g.barrel_count(name)
+        assert r["last"]["status"] == "waiting_output" and detail in r["last"]["detail"], \
+            (opts.keys(), r["last"]["detail"])
+        assert r["invItems"] == sum(n for _, n in opts["startItems"])
+        # Pulled stacks may have been returned, but no cargo was unloaded.
+        assert r["lost"] == r["moves"] == 0 and r["selected"] == 1
+        if "barrelItems" in opts:
+            for _, name, n in opts["barrelItems"]:
+                assert sim_count(r, name) == n
+        check_no_wired(r)
+    sim = Simulation(fuelSide="back", fuelStock=0, fuel="unlimited", barrelItems=full,
+                     startItems=[("test:carried", 1)], stopStatus="waiting_output")
+    assert sim.start()[0] == "TEST_END"
+    sim.g.drain_barrel()
+    assert sim.command(startup=True)[0] == "TEST_END"
+    check_complete(sim.results(), "shared output cleared")
 
 
 @test
@@ -1309,123 +1457,80 @@ def shared_partial_unload_retries_only_the_remaining_cargo():
     sim.g.drain_barrel()
     assert sim.command(startup=True)[0] == "POWER_CUT"
     r = sim.results()
-    assert r["outputMined"] == 4 and r["invItems"] == 0
-    assert r["barrel"][1]["count"] == 3 and r["barrelRemoved"]["test:carried"] == 64
-    assert r["wirePushes"] == 0 and not r["violations"]
+    assert r["outputMined"] == 4 and r["invItems"] == 0 and r["barrel"][1]["count"] == 3
+    check_no_wired(r)
 
 
 @test
-def shared_waits_for_coal_and_failed_transfers_then_resumes():
-    sim = Simulation(fuelSide="back", fuelStock=0, stopStatus="waiting_fuel",
-                     barrelItems=[(1, "minecraft:coal", 12)],
-                     startItems=[("test:carried", 1)], dropFails=True,
-                     cuts=["sleep:waiting_output"])
+def shared_partial_returns_keep_what_the_storage_refuses():
+    # A hopper fills the barrel during intake, so only part of the pulled
+    # nonfuel stack fits back. The rest stays in the turtle as cargo.
+    sim = Simulation(fuelSide="back", fuelStock=0, barrelSize=3, barrelCap=65,
+                     barrelItems=[(1, "test:junk", 64), (2, COAL, 1)],
+                     fillAfterSuck=["test:hopper", 30], cuts=["phase:mining"])
     assert sim.start()[0] == "POWER_CUT"
-    assert "insertion denied" in sim.results()["last"]["detail"]
-    sim.g.OPTIONS.dropFails = False
-    assert sim.command(startup=True)[0] == "TEST_END"
     r = sim.results()
-    assert "no coal blocks" in r["last"]["detail"] and r["wirePushes"] == 0
-    assert r["outputMined"] == 1 and r["moves"] == 0
-    sim.g.OPTIONS.refillAt = 1
-    sim.g.OPTIONS.wirePushFails = True
-    assert sim.command(startup=True)[0] == "TEST_END"
-    assert "no block was extracted" in sim.results()["last"]["detail"]
-    sim.g.OPTIONS.wirePushFails = False
-    assert sim.command(startup=True)[0] == "TEST_END"
-    r = check_complete(sim.results(), "shared refill")
-    assert r["barrel"][1]["name"] == "minecraft:coal" and r["barrel"][1]["count"] == 12
-    assert r["minedItems"] + 1 == r["outputMined"] and r["wirePushes"] > 0
+    assert r["fuel"] + r["moves"] == 800 and r["fuelBurnsFromBase"] == 1
+    assert sim.g.barrel_count("test:hopper") == 30 and sim.g.barrel_count("test:junk") == 35
+    assert sim.g.inv_count("test:junk") == 29 and r["lost"] == 0 and r["selected"] == 1
+    check_no_wired(r)
+    # A barrel that refuses a pulled item outright: kept, reported, never
+    # dropped into the world or burned.
+    r = run(fuelSide="back", fuelStock=0, stopStatus="", endAt=400, refuseNames=["test:sticky"],
+            barrelItems=[(1, "test:sticky", 5)])
+    assert r["last"]["status"] == "waiting_output", r["last"]["status"]
+    assert "cargo retained" in r["last"]["detail"], r["last"]["detail"]
+    assert "rejected item(s) the storage would not take back" in r["last"]["detail"] \
+        or "gave no items" in r["last"]["detail"], r["last"]["detail"]
+    assert r["invItems"] == 5 and r["lost"] == r["moves"] == r["fuel"] == 0
+    assert r["sharedSucks"] <= 2 * (400 // 60 + 1)
+    check_no_wired(r)
 
 
 @test
-def shared_output_is_independent_of_selective_fuel_capabilities():
-    for opts, detail in [
-        (dict(noDock=True), "requires a wired dock modem"),
-        (dict(dockOff=True), "getNameLocal unavailable"),
-        (dict(noPush=True), "list and slot-specific pushItems"),
-        (dict(noTurtleInventory=True), "Target is not an inventory"),
-    ]:
-        r = run(fuelSide="back", fuelStock=1, startItems=[("test:carried", 3)],
-                stopStatus="waiting_fuel", **opts)
-        assert r["last"]["status"] == "waiting_fuel" and detail in r["last"]["detail"]
-        assert r["outputMined"] == 3 and r["invItems"] == 0
-        assert r["wirePushes"] == r["lost"] == r["blindSucks"] == r["moves"] == 0
-        assert r["selected"] == 1 and not r["violations"]
-    r = run(fuelSide="back", startItems=[("test:carried", 3)], stopStatus="waiting_output",
-            noOutputCapability=True)
-    assert "no adjacent item inventory capability" in r["last"]["detail"]
-    assert r["invItems"] == 3 and r["outputMined"] == r["lost"] == r["wireAttempts"] == 0
+def shared_reboot_during_intake_never_duplicates_or_unloads_fuel():
+    cuts = ["before_suck", "after_suck", "after_suck", "before_refuel", "after_refuel",
+            "before_drop", "after_drop", "after_suck", "after_refuel"]
+    sim = Simulation(fuelSide="back", cuts=cuts, fuelStock=0, limit=1600, barrelSize=400,
+                     manyItems=True, startItems=[("test:carried", 5)],
+                     barrelItems=[(1, "test:junk", 64), (2, "test:dirt", 7), (3, COAL, 30)])
+    r, manual = recover(sim, len(cuts))
+    r = check_complete(r, "intake reboots")
+    assert not manual and r["cutCount"] == len(cuts)
+    assert sim.g.barrel_count("test:junk") == 64 and sim.g.barrel_count("test:dirt") == 7
+    # Every coal block that left the barrel was burned exactly once;
+    # none was unloaded back as cargo or duplicated.
+    assert 30 - sim.g.barrel_count(COAL) == r["fuelBurnsFromBase"]
+    assert r["fuel"] + r["moves"] == 800 * r["fuelBurnsFromBase"]
+    assert sim.g.barrel_total() == 64 + 7 + 5 + sim.g.barrel_count(COAL) + r["minedItems"]
+    check_no_wired(r)
 
 
 @test
-def shared_refreshes_sorted_slots_and_skips_virtual_coal():
-    for optional in [dict(noDetail=True), dict(detailFails=True)]:
-        sim = Simulation(fuelSide="back", fuelStock=0, limit=1600,
-                         barrelItems=[(1, "test:keep", 62), (2, "minecraft:coal_block", 3),
-                                      (4, "minecraft:coal_block", 1)],
-                         virtualCoalSlot=4, sortAfterDeposit=True, sortAfterFuel=True,
-                         startItems=[("test:carried", 3)], cuts=["before_dig"], **optional)
-        assert sim.start()[0] == "POWER_CUT"
-        r = sim.results()
-        assert r["fuel"] == 1600 and r["outputMined"] == 3
-        assert (r["pulledFrom"][1], r["pulledFrom"][2]) == (3, 5)
-        assert r["wireAttempts"] == 4 and r["wirePushes"] == 2 and r["wireLists"] >= 6
-        assert r["barrel"][1]["count"] == 62 and r["barrel"][4]["count"] == 1
-        assert r["invItems"] == r["lost"] == r["blindSucks"] == 0 and not r["violations"]
+def shared_missing_storage_never_sucks_world_items():
+    r = run(fuelSide="back", fuelStock=0, noOutput=True, stopStatus="waiting_output",
+            startItems=[("test:carried", 2)])
+    assert r["last"]["status"] in ("waiting_output", "error")
+    assert r["sharedSucks"] == 0 and r["invItems"] == 2 and r["lost"] == 0
 
 
 @test
-def shared_virtual_coal_and_unverified_transfers_fail_safely():
-    r = run(fuelSide="back", fuelStock=0, noDetail=True, barrelSize=2,
-            barrelItems=[(1, "test:full", 64), (2, "minecraft:coal_block", 1)],
-            virtualCoalSlot=2, startItems=[("test:carried", 2)], stopStatus="waiting_output")
-    assert "coal was listed but no block was extracted" in r["last"]["detail"]
-    assert r["wireAttempts"] == 1 and r["invItems"] == 2
-    assert r["outputMined"] == r["lost"] == r["blindSucks"] == 0
-    r = run(fuelSide="back", fuelStock=1, lyingResult=True)
-    assert r["last"]["status"] == "recovery_required"
-    assert "fuel buffer did not receive it" in r["last"]["detail"]
-    assert r["wireAttempts"] == 1 and r["fuel"] == r["moves"] == 0
-
-
-@test
-def shared_waits_safely_for_output_space_or_dock():
-    for opts, detail in [
-        (dict(noDock=True), "wired dock modem"),
-        (dict(twoWiredBarrels=True), "multiple wired inventories"),
-        (dict(fuel="unlimited"), "fuel tank has no room"),
-        (dict(startItems=[(f"test:carried_{i}", 1) for i in range(16)]), "all 16 turtle slots occupied"),
-    ]:
-        opts.setdefault("startItems", [("test:carried", 1)])
-        r = run(fuelSide="back", fuelStock=1, stopStatus="waiting_output", barrelSize=1, **opts)
-        assert detail in r["last"]["detail"] and r["last"]["status"] == "waiting_output"
-        assert r["moves"] == r["wirePushes"] == r["outputMined"] == 0
-        assert r["invItems"] == len(opts["startItems"]) and r["selected"] == 1
-        assert not r["blindSucks"] and not r["violations"]
-    sim = Simulation(fuelSide="back", fuelStock=0, fuel="unlimited",
-                     barrelItems=[(i, "test:full", 64) for i in range(1, 28)],
-                     startItems=[("test:carried", 1)], stopStatus="waiting_output")
+def shared_legacy_wired_checkpoint_resumes_directly():
+    # An existing back/back job saved by the wired-dock version: keeps its
+    # home and dock-name metadata, finishes a pending one-block buffer.
+    sim = Simulation(fuelSide="back", fuelStock=0, limit=1600, stopStatus="waiting_fuel")
     assert sim.start()[0] == "TEST_END"
-    assert sim.results()["last"]["status"] == "waiting_output"
-    sim.g.drain_barrel()
+    home = dict(sim.g.latest_record()["job"]["home"] or {}) if sim.g.latest_record()["job"]["home"] else None
+    sim.lua.execute('legacy_shared_fixture(4)')
+    sim.g.set_barrel(1, COAL, 10)
     assert sim.command(startup=True)[0] == "TEST_END"
-    r = check_complete(sim.results(), "shared output cleared")
-    assert r["minedItems"] + 1 == r["outputMined"]
-
-
-@test
-def shared_changed_source_fails_closed_without_redepositing():
-    sim = Simulation(fuelSide="back", fuelStock=1, wireRace=True, cuts=["after_wire_push"])
-    assert sim.start()[0] == "POWER_CUT"
-    for _ in range(2):
-        sim.command(startup=True)
-        r = sim.results()
-        assert r["last"]["status"] == "recovery_required"
-        assert "Unexpected item in shared fuel buffer" in r["last"]["detail"]
-        assert r["wirePushes"] == r["wrongPushes"] == r["invItems"] == 1
-        assert r["outputMined"] == r["moves"] == r["blindSucks"] == 0
-        assert r["selected"] == 1 and not r["violations"]
+    r = check_complete(sim.results(), "legacy wired checkpoint")
+    job = sim.g.latest_record()["job"]
+    assert job["barrel"] == "minecraft:barrel_0"
+    if home is not None:
+        assert dict(job["home"]) == home
+    assert r["fuelBurnsFromBase"] == 1 + 10 - sim.g.barrel_count(COAL)
+    check_no_wired(r)
 
 
 @test

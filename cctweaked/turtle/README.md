@@ -19,31 +19,46 @@ local OUTPUT_SIDE = "back"
 local FUEL_SIDE   = "back"
 ```
 
-### Shared storage and wired fuel dock
+### Shared storage, direct service
 
-1. Put the storage immediately behind the turtle at home and stock it with `minecraft:coal_block`. For unloading, CC:Tweaked must detect its generic `inventory` type on the turtle-facing side, and that side must accept the cargo. The script deposits directly; no wired modem, remote name, `pullItems`, or `getItemDetail` is required for output.
-2. For automatic fuel only, put a **Wired Modem (Full Block)** directly above home and another directly above the shared storage. They share a face and connect directly. Use a dedicated network: the only inventory on it other than the turtle must be the one physically behind home. Do not place unrelated inventories beside either modem.
-3. Put a stationary non-inventory CC peripheral (for example, a CC computer) directly above the home modem as a keepalive. It needs no program. Activate peripheral mode on both full-block modems by right-clicking them with the turtle home. The home modem can switch off if all its local peripherals disappear, so leave the keepalive in place while the turtle is away ([CC:Tweaked full-block modem implementation](https://raw.githubusercontent.com/cc-tweaked/CC-Tweaked/mc-1.21.x/projects/common/src/main/java/dan200/computercraft/shared/peripheral/modem/wired/WiredModemFullBlockEntity.java)).
+Put one storage block immediately behind the turtle at home, for example a Sophisticated Storage barrel with a Compacting Upgrade, and stock it with `minecraft:coal_block`. Cargo goes in with `turtle.drop()` and fuel comes out with `turtle.suck()` (`dropUp`/`suckUp` if the storage is above home). No wired modem, keepalive computer, `getNameLocal`, `getNamesRemote`, or `pushItems` is needed, and nothing has to be above home. A wireless or Ender modem upgrade is still used for dashboard telemetry, and GPS stays optional ([turtle API](https://tweaked.cc/module/turtle.html)).
 
-With the turtle at home in its original facing, this optional Lua REPL diagnostic checks the direct `inventory` type and shows what each wired endpoint exposes ([peripheral API](https://tweaked.cc/mc-1.21.x/module/peripheral.html), [modem API](https://tweaked.cc/peripheral/modem.html)):
+CC:Tweaked must report the generic `inventory` type on the turtle-facing side, and that side must accept cargo and allow extraction. Before every drop or suck the turtle checks that side, so missing storage never drops items into the world or picks up loose items.
+
+With the turtle at home in its original facing, this optional Lua REPL line checks the storage and lists what it exposes ([peripheral API](https://tweaked.cc/mc-1.21.x/module/peripheral.html)):
 
 ```lua
-print(peripheral.hasType("back","inventory")); local m=peripheral.wrap("top"); if m and m.getNameLocal then print(m.getNameLocal()); for _,n in pairs(m.getNamesRemote()) do print(n,textutils.serialize(m.getMethodsRemote(n))) end end
+print(peripheral.hasType("back","inventory")); for s,d in pairs(peripheral.call("back","list") or {}) do print(s,d.name,d.count) end
 ```
 
-For a saved job, prefer `chunk_dig status` at home. It maps the configured side using the saved heading and reports the peripheral types and generic `inventory` capability without turning. At heading `3`, home `back` is current `left`; an empty reading from current front or back does not say anything about that storage. The [turtle API](https://tweaked.cc/module/turtle.html) can inspect blocks straight ahead or vertically, not to the left or right, so `status` reports when the block itself was not inspected. If a turn is pending, the command shows the journal instead of probing the base sides.
+For a saved job, prefer `chunk_dig status` at home. It maps the configured side using the saved heading and reports the peripheral types and generic `inventory` capability without turning. At heading `3`, home `back` is current `left`; an empty reading from current front or back does not say anything about that storage. The turtle API can inspect blocks straight ahead or vertically, not to the left or right, so `status` reports when the block itself was not inspected. If a turn is pending, the command shows the journal instead of probing the base sides.
 
-On `resume`, shared base service turns in place to face horizontal storage before checking the front peripheral or dropping cargo. For `back/back` that means heading `2`; if it still reports `waiting_output`, the message includes the checked physical side, block ID or inspection result, and reported peripheral capabilities. Seeing the expected block with `inventory=false` means the orientation check worked, but the adjacent inventory capability is not exposed on that face. For shared top storage, the turtle faces original forward so it can access the horizontal wired dock from the front.
+On `resume`, shared base service turns in place with the journaled turn logic to face horizontal storage before checking it or dropping cargo. For `back/back` that means heading `2`. If it still reports `waiting_output`, the message includes the checked physical side, block ID or inspection result, and reported peripheral capabilities. Seeing the expected block with `inventory=false` means the orientation check worked, but the inventory capability is not exposed on that face. Storage on top needs no turn.
 
-For fuel, the wired storage must expose `list` and slot-specific `pushItems`, and `pushItems(turtleName, sourceSlot, 1, turtleSlot)` must reach a writable turtle slot. The script obtains the target from `getNameLocal()` and verifies what actually arrived; the network name alone does not prove transfers work. This uses the [CC:Tweaked inventory API](https://tweaked.cc/mc-1.21.x/generic_peripheral/inventory.html) and follows the [maintainer's wired turtle example](https://github.com/cc-tweaked/CC-Tweaked/discussions/601). `getItemDetail` is an optional extra check.
+#### How fuel intake works
 
-With compacting or sorting storage, a GUI count or listed stack is not proof that a coal block can be extracted. The script refreshes the slot list, tries only reported `minecraft:coal_block` slots, and waits if none delivers a block. If necessary, put actual coal blocks in slots exposed to automation, adjust the storage's extraction or upgrade settings, or supply coal blocks directly to the stopped turtle and resume.
+`turtle.suck` cannot choose a source slot or ask for coal. The storage decides which stack comes out. So each fuel intake is one bounded attempt:
 
-The [inventory API](https://tweaked.cc/mc-1.21.x/generic_peripheral/inventory.html) cannot atomically check the item type and transfer it. Do not remove or replace the storage, rearrange its slots, or let other automation modify either inventory while the turtle is servicing. Disable any voiding behavior on the cargo destination. If a concurrent change delivers a different item, the script stops with `recovery_required` and names the slot. Stop other access, check and remove that unexpected item, then run `chunk_dig resume` without moving or turning the turtle.
+1. The turtle records its inventory, then makes up to `INTAKE_PULLS` (4) pulls of up to 64 items, each into an empty slot. It counts what actually arrived.
+2. Every received item is inspected. Only names in `INTAKE_FUEL` are burned, which is just `minecraft:coal_block`. Mined coal or other combustible cargo is never burned from the storage.
+3. Rejected items and any unburned surplus coal stay in the turtle until the pulls end, so the same stack is not drawn again. Then they are dropped back. Anything the storage refuses stays in the turtle as cargo and is named in the status detail. Nothing is discarded.
+4. If no coal block arrived, the turtle reports `waiting_fuel` with what it pulled, and waits `INTAKE_RETRY_SECONDS` (60) before trying again, sooner if the storage listing changes. It stays responsive and keeps sending telemetry. It never runs a tight suck-and-return loop.
+
+The pull count is checkpointed before each pull. After a reboot mid-intake, the turtle inspects its live inventory against the recorded snapshot. It burns received coal blocks, returns the rest, and never unloads unprocessed fuel as cargo or pulls past the bound. Slot 1 is reselected after every temporary selection.
+
+#### Limitation: extraction order
+
+In a mixed inventory, coal the GUI shows can be unreachable. If more than `INTAKE_PULLS` other stacks come out first, the turtle never reaches the coal. Listing the inventory does not help, because `suck` cannot select a listed item. A compacting or sorting barrel may also expose stacks in an order that differs from the GUI. When this happens, `waiting_fuel` says that no coal block was reached by direct suck and lists what was pulled. Reliable options:
+
+- keep coal blocks in the first extracted slot and mined cargo after them
+- use a fuel-only inventory on a different side (separate mode, below)
+- hand coal blocks to the stopped turtle and resume
+
+If the turtle is full of cargo and the storage refuses it, the turtle tries one intake to burn coal and free space. Then it waits with `waiting_output` and keeps the cargo. With no empty turtle slot for the intake, it reports that too. Disable any voiding behavior on the storage, and do not let other automation rearrange it while the turtle is servicing.
 
 ### Other placements and separate inventories
 
-Allowed sides are `front`, `back`, `left`, `right` and `top`; `bottom` is reserved for the quarry shaft. For shared storage on another horizontal side, keep the full-block dock modem directly above home and connect the adjacent inventory to it. If both sides are `top`, the dock modem goes in front of home instead. Different sides still use the legacy separate-inventory mode; its fuel inventory should contain only coal blocks. Changing the constants affects new jobs only.
+Allowed sides are `front`, `back`, `left`, `right` and `top`; `bottom` is reserved for the quarry shaft. Shared storage can sit on any of these sides, including `top` (served with `dropUp`/`suckUp`). Different sides still use the legacy separate-inventory mode; its fuel inventory should contain only coal blocks. Changing the constants affects new jobs only.
 
 The quarry does not dig at the home level except to clear a gravity block that falls into the home cell itself. Storage blocks are never dug or replaced.
 
@@ -106,11 +121,11 @@ The flag can go anywhere after the program name. The positional arguments are th
 
 What happens after you confirm:
 
-1. Home position, facing, size, name, GPS anchor (if given), and storage sides are saved as usual, plus `findFloor` with the search limit. Home stays the original dock for the whole job.
+1. Home position, facing, size, name, GPS anchor (if given), and storage sides are saved as usual, plus `findFloor` with the search limit. Home stays the original home for the whole job.
 2. The usual initial base checks, unload, and refuel run at home.
 3. The turtle reports `finding_start_depth` and moves down one block at a time. It moves only when the block below inspects as confirmed air (`No block to inspect`). Each step is a normal journaled move with a checkpoint, and the 60-second turtle guard and fuel reserve apply.
 4. At the first diggable block below, it digs that block and starts the normal full-footprint layer at that level. It does not descend an extra layer. `chunk_dig status` shows `mining started at layer N`, and telemetry reports `firstLayer`.
-5. The recorded descent column becomes the first layer's route home. Every return, unload, refuel, resume, and recovery during the search or later uses it. A trip during the search climbs the column, services at the original dock, and returns to the exact saved search cell.
+5. The recorded descent column becomes the first layer's route home. Every return, unload, refuel, resume, and recovery during the search or later uses it. A trip during the search climbs the column, services at the original home, and returns to the exact saved search cell.
 
 It reports `find_floor_paused` and holds in place, retrying every `RETRY_SECONDS`, when the block below is:
 
@@ -145,7 +160,7 @@ shell.execute("/chunk_dig", "auto")
 - Slot 1 stays selected while mining and idle. Inventory work temporarily selects other slots for unloading, compacting partial stacks, and burning carried fuel. Slot 1 is selected again afterwards, including after errors.
 - All 16 slots hold cargo. No slot is reserved, and no portable chest is used.
 - Before every dig the turtle makes sure it has an empty slot. If none is free, it first merges partial stacks of the same item. If every slot is still occupied, it goes home with the status detail `no empty cargo slot`.
-- Shared-inventory refuelling prefers slot 1, but can use another empty slot (including one freed by compacting cargo or burning a carried coal-block stack). The slot is temporary, not reserved. The turtle checks and burns a transferred coal block explicitly with `turtle.refuel(1)` before unloading again. It never calls `turtle.suck` on shared storage.
+- Shared-inventory fuel intake uses empty slots as a temporary buffer (a full turtle can free one by burning a carried coal-block stack). The slots are not reserved. Received coal blocks are burned with `turtle.refuel(1)` one at a time, and everything else goes back before unloading resumes. See [How fuel intake works](#how-fuel-intake-works).
 - Fuel already in the inventory (for example mined coal) can be burned before making a trip just for fuel. The turtle selects that slot, burns one item at a time only until the fuel need is met, and reselects slot 1. Any remaining coal is not hoarded and is unloaded with the rest of the cargo.
 - Anything you put in the turtle before starting is unloaded into the output barrel at startup. The exception is fuel burned to reach the starting fuel requirement.
 
@@ -164,7 +179,7 @@ There is no fixed low-fuel threshold. The turtle records a route home through cl
 
 1. The turtle saves its exact cell, heading, and progress through the sweep.
 2. It travels home along recorded cleared cells: inside the current layer to where it entered, then back up through each layer's recorded route. These routes include any up or down steps from detours, so the turtle never assumes a straight path is open. If gravel or sand has fallen into a cleared quarry cell, it is dug again. Another turtle gets a dedicated `waiting_turtle` pause; other route obstructions report `blocked`.
-3. At home it burns carried coal blocks first as needed for the next departure, then other carried fuel if needed. It unloads all 16 slots, including surplus fuel, into the barrel. If the barrel cannot accept cargo, the turtle tries to draw and burn available coal blocks from the smallest coal stack to make room, then retries unloading. It finishes refuelling after unloading. On the final trip, it burns shared fuel only if needed to make unloading space and it can do so without overflowing.
+3. At home it burns carried coal blocks first as needed for the next departure, then other carried fuel if needed. It unloads all 16 slots, including surplus fuel, into the barrel. If the barrel cannot accept cargo, the turtle makes one bounded intake to burn coal blocks and free space, then retries unloading. It finishes refuelling after unloading. On the final trip, it burns shared fuel only if needed to make unloading space and it can do so without overflowing.
 4. It returns along the same route in reverse and turns back to the saved heading. It checks that its position matches the saved one, then continues the same sweep. No cell is skipped or repeated, and it doesn't descend an extra layer.
 
 ## Waiting and error states
@@ -174,7 +189,7 @@ The turtle keeps broadcasting telemetry while waiting.
 | Status | Meaning | What happens |
 | --- | --- | --- |
 | `waiting_output` | Adjacent storage is unverified, full, or rejecting cargo. The detail also says why fuel could not free space. | Stays home with remaining cargo. Make room or fix insertion access; the turtle retries every `RETRY_SECONDS`. |
-| `waiting_fuel` | Not enough fuel for departure, and the wired fuel path could not deliver an extractable coal block. | Stays home. Fix the named missing capability, expose actual `minecraft:coal_block`, or supply coal blocks directly to the stopped turtle. |
+| `waiting_fuel` | Not enough fuel for departure, and the bounded direct intake did not reach a coal block. The detail lists what was pulled and why, including the extraction-order limitation. | Stays home and retries after `INTAKE_RETRY_SECONDS` or when the storage contents change. Put coal blocks first in extraction order, use a fuel-only inventory, or supply coal blocks directly to the turtle. |
 | `blocked` | A cleared route cell is occupied by something it may not dig, or a mob or entity won't move. | Retries every `RETRY_SECONDS`. |
 | `waiting_turtle` | Another turtle occupies the pending action's front, up, or down target. The dashboard shows the blocked direction and target. | Waits 60 seconds without moving, turning, digging, attacking, or advancing the checkpoint. It rechecks the same target and repeats if occupied. After reboot it rechecks before retrying the saved action. |
 | `error` | Separate-mode base inventories missing at start, round trip too large for the fuel limit, or another execution error. | Does not continue mining. Fix the reported issue before resuming. |
@@ -270,7 +285,7 @@ Keep the archive intact; do not restore individual checkpoint files. An archive 
 
 ### Persistent job using output behind home and fuel above
 
-Installing the new script does not change an active job's saved `output=back, fuel=top`. Leave the old inventories in place until the turtle returns itself to original home. Do not pick it up or drive it home manually. To hold it at base, you can let it reach `waiting_output` with the output barrel full or `waiting_fuel` with the legacy fuel inventory depleted, then stop it with Ctrl+T. If it is waiting on the legacy setup, stop it before replacing the top fuel inventory with the dock.
+Installing the new script does not change an active job's saved `output=back, fuel=top`. Leave the old inventories in place until the turtle returns itself to original home. Do not pick it up or drive it home manually. To hold it at base, you can let it reach `waiting_output` with the output barrel full or `waiting_fuel` with the legacy fuel inventory depleted, then stop it with Ctrl+T. If it is waiting on the legacy setup, stop it before removing the top fuel inventory.
 
 Back up the old program, download the replacement, and inspect its saved pose. Do not edit or remove `/.chunk_dig`. Preserve existing startup logic.
 
@@ -280,7 +295,7 @@ wget https://raw.githubusercontent.com/tucker19/minecraft_scripts/main/cctweaked
 chunk_dig status
 ```
 
-With the stopped turtle at original home, no pending motion, and the new wired dock set up, run:
+With the stopped turtle at original home, no pending motion, and coal blocks in the storage behind home (no modem needed), run:
 
 ```text
 chunk_dig migrate-shared
@@ -288,7 +303,7 @@ chunk_dig status
 chunk_dig resume
 ```
 
-The migration checks the adjacent output capability and writes a new checkpoint without moving the turtle, changing its heading, or starting over. It accepts only an active saved `back/top` job at home and requires GPS verification if the job has a GPS anchor. If interrupted, check `status`: `fuel=top` means the change was not committed; `fuel=back` means it was and you can resume. If a pending action prevents migration, use the manual recovery procedure and let the job stop safely at base again. An already shared `back/back` job only needs the updated script and `chunk_dig resume`; its old peripheral name is no longer used for routing.
+The migration checks the adjacent output capability and writes a new checkpoint without moving the turtle, changing its heading, or starting over. It accepts only an active saved `back/top` job at home and requires GPS verification if the job has a GPS anchor. If interrupted, check `status`: `fuel=top` means the change was not committed; `fuel=back` means it was and you can resume. If a pending action prevents migration, use the manual recovery procedure and let the job stop safely at base again. An already shared `back/back` job from the wired-dock version only needs the updated script and `chunk_dig resume`. Its home and progress are unchanged, and its saved dock name is kept as metadata but no longer used. A coal block it was holding in a fuel buffer slot is burned first. You can remove the wired modems and keepalive computer while it is stopped at home.
 
 ### Pre-persistence job (no checkpoint)
 
@@ -302,7 +317,7 @@ Run as many mining turtles as you like in one quarry. There are no config or JSO
 
 ### What you build
 
-The bay is the same layout as the standalone [shared storage and wired fuel dock](#shared-storage-and-wired-fuel-dock). Pick the cell where the first turtle will sit (the bay), facing the direction the quarry should extend:
+The swarm bay still uses a wired dock, unlike standalone `chunk_dig`, which now serves shared storage directly. Pick the cell where the first turtle will sit (the bay), facing the direction the quarry should extend:
 
 1. Put **one shared barrel** directly behind the bay and stock it with coal blocks. All mined cargo goes into it too.
 2. Put a **Wired Modem (Full Block)** directly above the bay and another directly above the barrel. Put a stationary CC peripheral (a plain computer works) above the bay modem as a keepalive. Activate peripheral mode on both modems. The barrel must be the only inventory on that wired network, and the only inventory beside the bay.
@@ -369,7 +384,7 @@ Use this when a turtle stopped with a message about a pending turn or move, or y
 
 ### Running notes
 
-- Each turtle keeps its own parking spot as home and uses the bay one at a time, the same way standalone does. At the bay it burns carried coal blocks, unloads cargo, and pulls single coal blocks through the wired dock. It visits the bay when it has cargo, when fuel is below 800, or when a reachable patch needs more fuel.
+- Each turtle keeps its own parking spot as home and uses the bay one at a time. At the bay it burns carried coal blocks, unloads cargo, and pulls single coal blocks through the wired dock. It visits the bay when it has cargo, when fuel is below 800, or when a reachable patch needs more fuel.
 - Work is handed out one chunk at a time. Each assignment is one layer of one chunk (up to 256 blocks), taken from that chunk's highest unfinished layer, so each chunk is mined layer by layer like `chunk_dig`. Two turtles never work in the same chunk at once. A block is only assigned once the block above it is mined or blocked, so gravel and sand never fall into cleared space.
 - Parking: one spot per chunk, in the row under the bay, spread so each 16-wide band of chunks has its own spots.
 
@@ -398,10 +413,10 @@ pip install lupa
 python3 cctweaked/turtle/test_quarry.py
 ```
 
-The harness checks the existing quarry behavior and abandons the Lua coroutine around moves, turns, digs, transfers, checkpoint publication and phase changes. Collision tests simulate spare turtles in front, above, and below, including a second wait cycle, a turtle that arrives just before a dig or during a failed move, and reboot during home travel. Shared-inventory tests cover entry and reboot from all four headings, masked peripherals, sorting and virtual coal, and interrupted migration. Find-floor tests cover terrain directly below home, several empty layers, a column-only shaft (showing the skipped upper layers), the first mining level and full-footprint coverage below it, and fuel trips during the search that return to the saved cell through the original dock. They also cover pauses for water, lava, protected blocks, and inspection errors; turtles and failed moves in the column; the depth limit; power cuts at every journal and checkpoint boundary during the descent; interrupted turns before and after the search; and argument parsing, the confirmation prompt, and preflight with or without a saved job. Archive and new-job tests cover whole-directory preservation, numbering, invalid arguments and preflight failures, failed moves and fresh startup failures, and boot after archiving. These are simulated, not actual modded storage, block placement, or chunk unload/reload tests.
+The harness checks the existing quarry behavior and abandons the Lua coroutine around moves, turns, digs, transfers, checkpoint publication and phase changes. Collision tests simulate spare turtles in front, above, and below, including a second wait cycle, a turtle that arrives just before a dig or during a failed move, and reboot during home travel. Shared-inventory tests use direct drop/suck with no peripheral above home. They cover entry and reboot from all four headings, masked peripherals, top storage, coal mixed with cargo, coal beyond the pull bound, repeated nonfuel extraction and the retry rate, empty, full and rejecting storage, partial returns, no temporary slot, reboots at each intake step, a legacy wired-dock checkpoint, and interrupted migration. Any wired-network call in shared mode fails the test. Find-floor tests cover terrain directly below home, several empty layers, a column-only shaft (showing the skipped upper layers), the first mining level and full-footprint coverage below it, and fuel trips during the search that return to the saved cell through the original home. They also cover pauses for water, lava, protected blocks, and inspection errors; turtles and failed moves in the column; the depth limit; power cuts at every journal and checkpoint boundary during the descent; interrupted turns before and after the search; and argument parsing, the confirmation prompt, and preflight with or without a saved job. Archive and new-job tests cover whole-directory preservation, numbering, invalid arguments and preflight failures, failed moves and fresh startup failures, and boot after archiving. These are simulated, not actual modded storage, block placement, or chunk unload/reload tests.
 
 `python3 -m unittest discover -s cctweaked/turtle -p "test_swarm*.py"` runs the swarm suites. The runtime suite runs the real coordinator and worker programs against simulated turtles, GPS, Rednet, wired dock, and filesystem. It covers a zero-config quarry where three turtles define, join, and clear a one-layer chunk, plus a reboot during the first turtle's probe with a lost define reply and a coordinator restart. It also covers a newcomer losing power mid-lane, startup-hook preservation, bay contention, and the earlier collision and station cases. A simulated "cut" stops the program at a chosen move and restarts it from saved files, which models an unload but is not an in-game unload/reload test.
 
 To check your installed build, put a spare turtle in front of a stopped turtle and run `lua`, then `local ok,b=turtle.inspect(); print(ok,textutils.serialize(b))`. Repeat with both turtle types; the result reports the block ID and any inspectable tags. For an in-game collision smoke test, use a disposable quarry and place a spare turtle in the next front/up/down cell before resuming. Leave one through two checks and remove another during a pause. Check that the display stays on `WAITING TURTLE` until the next recheck, then the quarry continues without relocating the mining turtle.
 
-For an in-game smoke test, use a sacrificial one-chunk job. Start with low fuel, non-fuel items before the coal in the shared inventory, and some cargo in the turtle. Check that the cargo is deposited, only coal blocks are withdrawn, and the dock reconnects on a return trip. Empty mined output as needed. Travel far enough to unload the turtle naturally, return, and check `chunk_dig status` or the dashboard.
+For an in-game smoke test, use a sacrificial one-chunk job. Start with low fuel, non-fuel items before the coal in the shared inventory, and some cargo in the turtle. Check that the cargo is deposited, only coal blocks are burned, and the other pulled items go back. Empty mined output as needed. Travel far enough to unload the turtle naturally, return, and check `chunk_dig status` or the dashboard.

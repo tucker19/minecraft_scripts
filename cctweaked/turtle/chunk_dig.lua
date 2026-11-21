@@ -366,6 +366,7 @@ local function validateState(r)
     for i,t in ipairs(s.tasks) do
         if not validTask(t,i) then recovery("Invalid checkpoint task at depth " .. i) end
         if t.sharedFuelSlot and s.output~=s.fuel then recovery("Invalid shared fuel buffer") end
+        if t.intake and (s.output~=s.fuel or t.sharedFuelSlot) then recovery("Invalid shared fuel intake record") end
         if t.kind=="floor" and (not s.findFloor or i~=2 or s.layer~=0
             or #t.path-1>s.findFloor.maxDepth) then recovery("Invalid find-floor search record") end
     end
@@ -745,43 +746,24 @@ local function baseWait(t,stage,message)
     waitFor(stage,message)
 end
 
-local function wireCall(fn,...)
-    local ok,value=pcall(fn,...)
-    if ok then return value end
-    if value=="Terminated" then fail(value) end
-    return nil,tostring(value)
-end
-local function fuelDockSide(which) return which=="top" and "front" or "top" end
-local function fuelDock(which)
-    local dockHomeSide=fuelDockSide(which)
-    local dockSide=physicalSide(dockHomeSide)
-    local m=peripheral.wrap(dockSide)
-    if not m or type(m.isWireless)~="function" or m.isWireless()
-        or type(m.getNameLocal)~="function" or type(m.getNamesRemote)~="function"
-        or type(m.getMethodsRemote)~="function" or type(m.callRemote)~="function" then
-        return nil,"selective fuel requires a wired dock modem with remote inventory calls; " .. sideProbe(dockHomeSide)
-    end
-    local id=wireCall(m.getNameLocal)
-    if type(id)~="string" or id=="" then
-        return nil,"wired dock does not address this turtle (getNameLocal unavailable); enable peripheral mode and check keepalive"
-    end
-    local names=wireCall(m.getNamesRemote)
-    local name,methods
-    for _,n in pairs(names or {}) do
-        if n~=id then
-            local available={}
-            for _,method in pairs(wireCall(m.getMethodsRemote,n) or {}) do available[method]=true end
-            if available.list and available.pushItems then
-                if name then return nil,"multiple wired inventories expose list/pushItems; use a dedicated network for the shared storage" end
-                name,methods=n,available
-            end
-        end
-    end
-    if not name then return nil,"selective fuel requires list and slot-specific pushItems on the wired shared inventory" end
-    return {id=id,detail=methods.getItemDetail,call=function(method,...)
-        return wireCall(m.callRemote,name,method,...)
-    end}
-end
+-- Shared output and fuel in one adjacent inventory, serviced directly with
+-- drop/suck (dropUp/suckUp for top storage). No modem or wired network.
+--
+-- turtle.suck cannot choose a source slot or ask for coal; it takes items
+-- in the storage's own extraction order. Intake is therefore a bounded
+-- attempt: at most INTAKE_PULLS pulls of up to 64 items, each into an empty
+-- turtle slot. Every received item is inspected; only INTAKE_FUEL is burned.
+-- Rejected items stay in the turtle until the attempt ends, so the same
+-- stack is not pulled straight back, then are returned (anything the
+-- storage refuses is kept as cargo). A failed attempt waits
+-- INTAKE_RETRY_SECONDS, or until the storage listing changes, before the
+-- next one. The attempt is checkpointed with a snapshot of the turtle
+-- inventory taken before the first pull, so after a reboot anything above
+-- that snapshot is known to be unprocessed intake, never ordinary cargo.
+local INTAKE_FUEL = {[COAL_BLOCK]=true}
+local INTAKE_PULLS = 4
+local INTAKE_RETRY_SECONDS = 60
+local intakeHold -- {untilTime, listing, message}; in memory only
 
 local function roomForFuel(t)
     local headroom=limit()-fuel()
@@ -793,7 +775,7 @@ local function bufferSlot()
 end
 
 -- A full cargo inventory can still make room if the tank can take
--- an entire carried coal-block stack plus the block from the barrel.
+-- an entire carried coal-block stack plus a block from the storage.
 local function burnCarriedForBuffer()
     local max=math.floor((limit()-fuel())/fuelValues[COAL_BLOCK])-1
     if max<1 then return end
@@ -810,69 +792,129 @@ local function burnCarriedForBuffer()
     end
 end
 
-local function coalSlot(items,tried)
-    local from,best,count=nil,nil,0
-    for i,d in pairs(items) do
-        if integer(i,1,2^31-1) and type(d)=="table" and d.name==COAL_BLOCK
-            and type(d.count)=="number" and d.count>0 and not tried[i] then
-            count=count+1
-            if not best or d.count<best or (d.count==best and i<from) then from,best=i,d.count end
-        end
+local function inventorySnapshot()
+    local s={}
+    for i=1,16 do
+        local d=turtle.getItemDetail(i)
+        s[i]=d and {name=d.name,count=d.count} or false
     end
-    return from,count
+    return s
 end
-local function sharedPull(t)
-    if not roomForFuel(t) or fuel()==math.huge then return false,"fuel tank has no room for a coal block" end
-    local dock,missing=fuelDock(S.output)
-    if not dock then return false,missing end
-    local items,why=dock.call("list")
-    if type(items)~="table" then return false,"cannot list wired shared inventory: " .. tostring(why) end
-    local tried={}
-    local _,attempts=coalSlot(items,tried)
-    if attempts==0 then return false,"no coal blocks exposed by the wired inventory" end
-    local into=bufferSlot() or burnCarriedForBuffer()
-    if not into then return false,"all 16 turtle slots occupied; no slot for a coal block" end
-    -- Persist the empty buffer slot before the transfer. A reboot can
-    -- consume a delivered coal block or detect a changed source slot.
-    t.sharedFuelSlot=into
-    checkpoint()
-    local problem="coal slots changed before transfer"
-    -- Refresh after the checkpoint and every failed attempt. Do not chase
-    -- moving virtual slots indefinitely or retry the same index in a pass.
-    for _=1,attempts do
-        items,why=dock.call("list")
-        if type(items)~="table" then return false,"cannot refresh wired shared inventory: " .. tostring(why) end
-        local from=coalSlot(items,tried)
-        if not from then break end
-        tried[from]=true
-        local d=items[from]
-        if dock.detail then
-            local detail,err=dock.call("getItemDetail",from)
-            -- An optional method that errors is not needed for a fresh list.
-            if not err then d=detail end
-        end
-        if d and d.name==COAL_BLOCK then
-            local moved,err=dock.call("pushItems",dock.id,from,1,into)
-            local got=turtle.getItemDetail(into)
-            if got and (got.name~=COAL_BLOCK or got.count~=1) then
-                recovery("Unexpected item in shared fuel buffer slot " .. into .. "; stop other access to the inventory and remove that item before resuming")
-            end
-            if got then return true end
-            if err then
-                return false,"wired slot transfer to the turtle failed; verify the turtle exposes a writable inventory: " .. err
-            end
-            if moved~=0 then
-                recovery("Wired transfer returned " .. tostring(moved) .. " but the fuel buffer did not receive it; inspect both inventories before resuming")
-            end
-            problem="coal was listed but no block was extracted into turtle slot " .. into
-                .. "; check storage extraction/compaction or the wired turtle target"
+-- Items in slot i received by the current intake attempt.
+local function intakeExtra(t,i)
+    local d=turtle.getItemDetail(i)
+    if not d then return nil,0 end
+    local b=t.intake.base[i]
+    if b and b.name==d.name then return d,math.max(0,d.count-b.count) end
+    return d,d.count
+end
+-- Storage listing, only as a hint and change detector. It never selects
+-- what suck returns.
+local function storageListing(which)
+    local ok,items=pcall(peripheral.call,physicalSide(which),"list")
+    if not ok or type(items)~="table" then return nil end
+    local keys,coal={},false
+    for slot,d in pairs(items) do
+        if type(d)=="table" and type(d.name)=="string" then
+            keys[#keys+1]=tostring(slot) .. "=" .. d.name .. "x" .. tostring(d.count)
+            if INTAKE_FUEL[d.name] then coal=true end
         end
     end
-    return false,problem
+    table.sort(keys)
+    return table.concat(keys,";"),coal
+end
+local function describeSeen(seen)
+    local parts={}
+    for name,n in pairs(seen or {}) do parts[#parts+1]=n .. " " .. name end
+    table.sort(parts)
+    return #parts>0 and table.concat(parts,", ") or "nothing"
+end
+local function startIntake(t,purpose)
+    local into=bufferSlot() or burnCarriedForBuffer()
+    if not into then return false,"all 16 turtle slots occupied; no temporary slot for fuel intake" end
+    t.intake={stage="pull",purpose=purpose,pulls=0,base=inventorySnapshot(),seen={},refused={}}
+    return true
+end
+local function finishIntake(t,result,why)
+    t.intake.stage,t.intake.result,t.intake.why="done",result,why
+    return true
+end
+local function intakeStep(t)
+    local I=t.intake
+    local top=physicalSide(S.output)=="top"
+    if I.stage=="done" then return end
+    -- Burn received fuel first, so it is never returned or unloaded unburned.
+    for i=1,16 do
+        local d,n=intakeExtra(t,i)
+        while n>0 and INTAKE_FUEL[d.name] and roomForFuel(t) and fuel()~=math.huge do
+            if not burn(i) then break end
+            n=n-1
+        end
+    end
+    if I.stage=="pull" then
+        if fuel()==math.huge or not roomForFuel(t) then I.stage="return"; I.result="fueled"; return true end
+        if I.pulls>=INTAKE_PULLS then I.stage="return"; I.result="limit"; return true end
+        local into
+        for i=1,16 do if turtle.getItemCount(i)==0 then into=i; break end end
+        if not into then I.stage="return"; I.result="no_slot"; return true end
+        if not inventoryAt(S.output,true) then I.stage="return"; I.result="missing"; return true end
+        -- Count the pull before making it: a reboot cannot exceed the bound.
+        I.pulls=I.pulls+1
+        checkpoint()
+        local before=inventorySnapshot()
+        turtle.select(into)
+        local _,why=(top and turtle.suckUp or turtle.suck)(64)
+        turtle.select(1)
+        local got=0
+        for i=1,16 do
+            local d=turtle.getItemDetail(i)
+            local b=before[i]
+            local n=d and (d.count-((b and b.name==d.name) and b.count or 0)) or 0
+            if n>0 then got=got+n; I.seen[d.name]=(I.seen[d.name] or 0)+n end
+        end
+        if got==0 then I.stage="return"; I.result="empty"; I.why=why and tostring(why) or nil end
+        return true
+    end
+    -- Return stage: give back rejected items and unburned surplus fuel.
+    for i=16,1,-1 do
+        local _,n=intakeExtra(t,i)
+        if n>0 and not I.refused[i] then
+            if not inventoryAt(S.output,true) then I.refused[i]=true; return true end
+            turtle.select(i)
+            local before=turtle.getItemCount(i)
+            local ok,why=(top and turtle.dropUp or turtle.drop)(n)
+            turtle.select(1)
+            if turtle.getItemCount(i)>=before then I.refused[i]=true end
+            return true
+        end
+    end
+    local kept=0
+    for i=1,16 do local _,n=intakeExtra(t,i); kept=kept+n end
+    I.kept=kept
+    I.stage="done"
+    return true
+end
+-- Explain a finished attempt that did not provide enough fuel.
+local function intakeProblem(I,hasCoalListed)
+    local seen="pulled " .. describeSeen(I.seen) .. " in " .. I.pulls .. " bounded pull(s)"
+    local kept=(I.kept or 0)>0 and ("; " .. I.kept .. " rejected item(s) the storage would not take back are kept in the turtle") or ""
+    if I.result=="no_slot" then return "no empty turtle slot for fuel intake; " .. seen .. kept end
+    if I.result=="missing" then return "shared inventory disappeared during intake; " .. seen .. kept end
+    if I.pulls<=1 and I.result=="empty" and not next(I.seen) then
+        return "shared inventory gave no items (empty, or it does not allow extraction" .. (I.why and (": " .. I.why) or "") .. ")"
+    end
+    if hasCoalListed==false then
+        return "shared inventory lists no " .. COAL_BLOCK .. "; add coal blocks; " .. seen .. kept
+    end
+    return "no " .. COAL_BLOCK .. " reached by direct suck; " .. seen .. kept
+        .. ". suck takes items in the storage's own extraction order and cannot select coal,"
+        .. " so other items ahead of it can block coal the GUI shows; use a fuel-only inventory"
+        .. " or a separate fuel side"
 end
 
 local function sharedBase(t)
     if t.sharedFuelSlot then
+        -- From an older wired-dock checkpoint: finish that one coal block.
         local d=turtle.getItemDetail(t.sharedFuelSlot)
         if d then
             if d.name~=COAL_BLOCK or d.count~=1 then
@@ -899,49 +941,81 @@ local function sharedBase(t)
         if face(0) then fail("round trip needs " .. t.need .. " fuel but the fuel limit is " .. limit()) end
         return
     end
-    if not t.final then
+    if not t.intake and not t.final then
         carriedBlocks(t.need)
         carried(t.need)
     end
-    -- Check horizontally mounted storage through the front, not through
-    -- an upgrade side that can mask an adjacent peripheral. With a top
-    -- inventory, face home-front so its wired dock is not masked either.
-    if not faceSide(S.output=="top" and fuelDockSide(S.output) or S.output) then return end
+    -- Horizontal storage is checked through the front, never through an
+    -- upgrade side that can mask an adjacent peripheral. Top needs no turn.
+    if not faceSide(S.output) then return end
     -- A block on its own does not establish a usable adjacent inventory.
     if not inventoryAt(S.output,true) then
-        waitFor("waiting_output","no adjacent item inventory capability: " .. sideProbe(S.output))
+        if t.intake and t.intake.stage~="done" then return intakeStep(t) end
+        waitFor(t.intake and "waiting_fuel" or "waiting_output",
+            "no adjacent item inventory capability; items retained: " .. sideProbe(S.output))
         return
     end
     if t.stage=="validate_output" or t.stage=="validate_fuel" or t.stage=="invalid_base" then
-        t.stage,t.problem="unload",nil
+        t.stage,t.problem=t.intake and "refuel" or "unload",nil
         return true
+    end
+    -- An intake in progress always finishes before any unloading.
+    if t.intake and t.intake.stage~="done" then return intakeStep(t) end
+    local now=os.clock()
+    if t.intake then
+        local I=t.intake
+        t.intake=nil
+        if I.purpose=="fuel" and fuel()>=t.need then
+            -- Enough for this trip even if the tank is not full: never
+            -- start another pull-and-return cycle just to top up.
+            intakeHold=nil
+            t.stage="orient"
+        elseif I.purpose=="fuel" then
+            local listing,coal=storageListing(S.output)
+            intakeHold={untilTime=now+INTAKE_RETRY_SECONDS,listing=listing,message=intakeProblem(I,coal)}
+        elseif I.purpose=="cargo" and fuel()<limit() and roomForFuel(t) and I.result~="fueled" then
+            local listing=storageListing(S.output)
+            intakeHold={untilTime=now+INTAKE_RETRY_SECONDS,listing=listing,message=intakeProblem(I)}
+        else
+            intakeHold=nil
+        end
+        return true
+    end
+    local held=false
+    if intakeHold then
+        local listing=storageListing(S.output)
+        if now<intakeHold.untilTime and (listing==nil or listing==intakeHold.listing) then held=true
+        else intakeHold=nil end
     end
     local hasCargo,transferError
     for i=1,16 do
         local n=turtle.getItemCount(i)
         if n>0 then
             hasCargo=true
-            if not inventoryAt(S.output,true) then
-                baseWait(t,"waiting_output","adjacent inventory capability disappeared; cargo retained; " .. sideProbe(S.output))
-                return
-            end
             local _,err=drop(S.output,i)
             if turtle.getItemCount(i)<n then return end
             transferError=err or "no cargo accepted"
         end
     end
     if hasCargo then
-        local ok,err=sharedPull(t)
-        if ok then return end
-        baseWait(t,"waiting_output",transferError .. "; " .. err)
+        -- Burning coal from a full storage can free space for cargo.
+        if not held and fuel()~=math.huge and roomForFuel(t) then
+            local ok,err=startIntake(t,"cargo")
+            if ok then return true end
+            transferError=transferError .. "; " .. err
+        elseif held then transferError=transferError .. "; " .. intakeHold.message end
+        baseWait(t,"waiting_output",transferError .. "; cargo retained")
         return
     end
     if t.final or fuel()==math.huge or not roomForFuel(t) then t.stage="orient"; return true end
     if t.stage~="refuel" and t.stage~="waiting_fuel" then t.stage="refuel"; return true end
-    local ok,err=sharedPull(t)
-    if ok then return end
-    if fuel()>=t.need then t.stage="orient"; return true end
-    baseWait(t,"waiting_fuel",err)
+    if not held then
+        local ok,err=startIntake(t,"fuel")
+        if ok then return true end
+        intakeHold={untilTime=now+S.retry,message=err}
+    end
+    if fuel()>=t.need then intakeHold=nil; t.stage="orient"; return true end
+    baseWait(t,"waiting_fuel",intakeHold and intakeHold.message or "waiting for fuel")
 end
 
 -- Cleared geometry is persisted as integer cell records, not Lua closures.
@@ -1011,7 +1085,7 @@ local function routeFrom(c,x,z)
     return append(path,region.up)
 end
 -- During a find-floor search there is no mined layer yet. The only route
--- home is the recorded descent column, back up to the original dock.
+-- home is the recorded descent column, back up to the original home.
 local function floorTask()
     for i=#S.tasks,1,-1 do if S.tasks[i].kind=="floor" then return S.tasks[i] end end
 end
@@ -1519,6 +1593,20 @@ handlers.job = function(t)
     return true
 end
 
+local function validIntake(I)
+    if type(I)~="table" or not ({pull=true,["return"]=true,done=true})[I.stage]
+        or (I.purpose~="fuel" and I.purpose~="cargo") or not integer(I.pulls,0,INTAKE_PULLS)
+        or type(I.base)~="table" or type(I.seen)~="table" or type(I.refused)~="table"
+        or (I.result~=nil and type(I.result)~="string") or (I.why~=nil and type(I.why)~="string")
+        or (I.kept~=nil and not integer(I.kept,0,16*64)) then return false end
+    for i=1,16 do
+        local b=I.base[i]
+        if b~=false and (type(b)~="table" or type(b.name)~="string" or not integer(b.count,1,64)) then return false end
+    end
+    for k,v in pairs(I.seen) do if type(k)~="string" or not integer(v,1,2^31) then return false end end
+    for k,v in pairs(I.refused) do if not integer(k,1,16) or v~=true then return false end end
+    return true
+end
 local stages={
     job={start=true,first=true,first_land=true,found=true,layer=true,below=true,descend=true,next=true,final=true,done=true},
     floor={search=true,land=true,stopped=true},
@@ -1531,7 +1619,8 @@ validTask=function(t,i)
     if type(t)~="table" or not handlers[t.kind] or (t.kind=="job")~=(i==1)
         or (stages[t.kind] and not stages[t.kind][t.stage])
         or (t.moved~=nil and (t.moved~=true or (t.kind~="walk" and t.kind~="mine" and t.kind~="floor")))
-        or (t.sharedFuelSlot~=nil and (t.kind~="base" or not integer(t.sharedFuelSlot,1,16))) then return false end
+        or (t.sharedFuelSlot~=nil and (t.kind~="base" or not integer(t.sharedFuelSlot,1,16)))
+        or (t.intake~=nil and (t.kind~="base" or not validIntake(t.intake))) then return false end
     local k=t.kind
     if k=="walk" then return verifyRoute(t.path) and integer(t.i,2,#t.path+1) end
     if k=="floor" then
@@ -1688,8 +1777,11 @@ local function run()
             print(("Pending %s #%d\nBefore: %s\nAfter: %s"):format(j.op,j.seq,describe(j.before),describe(j.after)))
         elseif same(S.pos,HOME) then
             print("Output check (using saved heading): " .. sideProbe(S.output))
-            local which=S.output==S.fuel and fuelDockSide(S.output) or S.fuel
-            print((S.output==S.fuel and "Fuel dock check" or "Fuel check") .. " (using saved heading): " .. sideProbe(which))
+            if S.output==S.fuel then
+                print("Shared output and fuel: direct drop/suck on the same inventory; no modem needed")
+            else
+                print("Fuel check (using saved heading): " .. sideProbe(S.fuel))
+            end
         end
         return
     end
