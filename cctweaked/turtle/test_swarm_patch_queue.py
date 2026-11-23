@@ -221,6 +221,79 @@ class PatchQueueTests(unittest.TestCase):
             assert(claim(q,7,3,"0,69,-1",5000).grant)
         """)
 
+    def test_find_floor_is_a_quarry_setting_and_search_finishes_are_checked(self):
+        self.lua.execute("""
+            local s=Queue.define{worker=7,bay="0,70,0",park="0,69,-1",heading=0,chunks=1,bottom=60,
+                quarryId="q",manifestId="m",dimension="auto",findFloor={maxDepth=384}}
+            assert(s.auto.findFloor.maxDepth==384 and next(s.auto.floors)==nil)
+            assert(Queue.defineResult(s).findFloor.maxDepth==384)
+            assert(commit(Queue.pack(s)))
+            local q=reopen()
+            assert(q.state.auto.findFloor.maxDepth==384,"setting not persisted")
+            local seq=1
+            local function nextSeq() seq=seq+1; return seq end
+            local search
+            for _=1,40 do
+                local r=claim(q,7,nextSeq(),q.state.parked[7],100000)
+                local g=assert(r.grant)
+                assert(g.findFloor and g.findFloor.maxDepth==384,"grant without the quarry setting")
+                if g.search then search=g break end
+                local evidence={}
+                for _,p in ipairs(g.cells) do evidence[p]="clear" end
+                assert(q:finish(7,nextSeq(),q.state.parked[7],g.id,evidence))
+            end
+            assert(search and search.search.bottom==60 and search.chunk.y==68)
+            assert(search.cells[1]==search.route[#search.route]:gsub(",69,",",68,"),search.cells[1])
+            local home=q.state.parked[7]
+            local c=search.cells
+            -- Not a clear-only prefix, a wrong floor, or a floor without evidence: refused.
+            assert(not q:finish(7,nextSeq(),home,search.id,{[c[2]]="clear"}))
+            assert(not q:finish(7,nextSeq(),home,search.id,{[c[1]]="clear",[c[2]]="blocked"}))
+            assert(not q:finish(7,nextSeq(),home,search.id,{[c[1]]="clear"},64))
+            -- Two air cells, floor at the third.
+            local x,_,z=c[1]:match("^(-?%d+),(-?%d+),(-?%d+)$")
+            local okSeq=nextSeq()
+            local ev={[c[1]]="clear",[c[2]]="clear"}
+            assert(q:finish(7,okSeq,home,search.id,ev,66))
+            -- The same finish replayed is accepted; a changed floor is not.
+            assert(q:finish(7,okSeq,home,search.id,ev,66))
+            assert(not q:finish(7,okSeq,home,search.id,ev,65))
+            q=reopen()
+            local f=q.state.auto.floors[search.chunk.k]
+            assert(f.status=="found" and f.y==66,tostring(f.status).." "..tostring(f.y).." "..tostring(f.at))
+            -- Layers between the top and the floor are skipped except the column.
+            for y=67,68 do
+                assert(Queue.workGet(q.state,x..","..y..","..z)=="clear")
+                assert(Queue.workGet(q.state,(x+5)..","..y..","..(z-5))~="unclaimed")
+            end
+            -- The floor block itself is still work for the normal layers.
+            assert(Queue.workGet(q.state,x..",66,"..z)=="unclaimed")
+            local r=claim(q,7,nextSeq(),home,100000)
+            assert(r.grant and not r.grant.search and r.grant.chunk.y==66,"normal layers do not start at the floor")
+        """)
+
+    def test_older_ledger_without_find_floor_opens_disabled(self):
+        self.lua.execute("""
+            local s=Queue.define{worker=7,bay="0,70,0",park="0,69,-1",heading=0,chunks=1,bottom=60,
+                quarryId="q",manifestId="m",dimension="auto"}
+            s.auto.findFloor,s.auto.floors=nil,nil
+            assert(commit(Queue.pack(s)))
+            local q=reopen()
+            assert(q.state.auto.findFloor==nil and Queue.defineResult(q.state).findFloor==nil)
+            local r=claim(q,7,2,"0,69,-1",5000)
+            assert(r.grant and r.grant.findFloor==nil and r.grant.search==nil)
+            -- A finish saved before floors existed replays with its old digest.
+            local ev={}
+            for _,p in ipairs(r.grant.cells) do ev[p]="clear" end
+            assert(q:finish(7,3,"0,69,-1",r.grant.id,ev))
+            q=reopen()
+            assert(q:finish(7,3,"0,69,-1",r.grant.id,ev))
+            assert(not q:finish(7,3,"0,69,-1",r.grant.id,ev,60))
+            -- Depth limits outside 2..4096 are refused at definition.
+            assert(not pcall(Queue.define,{worker=7,bay="0,70,0",park="0,69,-1",heading=0,chunks=1,bottom=60,
+                quarryId="q",manifestId="m",dimension="auto",findFloor={maxDepth=1}}))
+        """)
+
     def test_six_joins_in_same_chunk_without_overlapping_work_or_routes(self):
         self.lua.execute("""
             local staging,work={},{}

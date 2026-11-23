@@ -91,10 +91,7 @@ local function workGet(s,p)
     return rawWork(s,p)
 end
 local OWNED=setmetatable({},{__mode="kv"})
-local function workSet(s,p,v)
-    if not s.box then s.work[p]=v; return end
-    local y,k,i=boxCell(s,p)
-    assert(y and CHAR[v],"cell outside quarry box")
+local function ownLayer(s,y)
     local layer=s.layers[y]
     if OWNED[layer]~=s then
         -- Layer tables are shared between snapshots until one is changed.
@@ -103,6 +100,13 @@ local function workSet(s,p,v)
         s.layers[y],layer=own,own
         OWNED[own]=s
     end
+    return layer
+end
+local function workSet(s,p,v)
+    if not s.box then s.work[p]=v; return end
+    local y,k,i=boxCell(s,p)
+    assert(y and CHAR[v],"cell outside quarry box")
+    local layer=ownLayer(s,y)
     local e=layer[k]
     if #e==1 then
         if e==CHAR[v] then return end
@@ -169,6 +173,22 @@ local function validate(s)
         for i,col in ipairs(a.parkCol) do
             assert(integer(col,0,#a.lane-1) and a.infra[a.park[i]]=="park","invalid parking layout")
         end
+        -- Find-floor is a job setting fixed when the quarry is defined. Older
+        -- ledgers have neither field, which means disabled.
+        if a.findFloor~=nil then
+            assert(type(a.findFloor)=="table" and integer(a.findFloor.maxDepth,2,4096)
+                and type(a.floors)=="table","invalid find-floor setting")
+            for k,f in pairs(a.floors) do
+                local y,fk=boxCell(s,type(f)=="table" and f.at)
+                assert(integer(k,1,a.chunks^2) and y==s.box.y1 and fk==k
+                    and integer(f.y,s.box.y0,s.box.y1-1)
+                    and (f.status=="searching" or f.status=="found" or f.status=="limit"),"invalid find-floor record")
+                local x,_,z=coords(f.at)
+                for cy=s.box.y1-1,f.status=="found" and f.y+1 or f.y,-1 do
+                    assert(rawWork(s,key(x,cy,z))=="clear","find-floor column is not clear")
+                end
+            end
+        else assert(a.floors==nil,"invalid find-floor setting") end
         assert(s.revoked==nil or type(s.revoked)=="table","invalid revocations")
         for owner,id in pairs(s.revoked or {}) do
             assert(integer(owner,0,2^31-1) and integer(id,1,s.nextId-1) and not s.active[owner]
@@ -263,12 +283,28 @@ local function validate(s)
             if s.auto then
                 -- One assignment per chunk, all on one layer of that chunk.
                 local ch=g.chunk
+                local ff=s.auto.findFloor
                 assert(type(ch)=="table" and integer(ch.k,1,s.box.n^2) and not chunks[ch.k],"invalid chunk grant")
+                assert((g.findFloor==nil)==(ff==nil)
+                    and (ff==nil or (type(g.findFloor)=="table" and g.findFloor.maxDepth==ff.maxDepth)),
+                    "grant find-floor setting differs from the quarry")
                 chunks[ch.k]=true
-                for _,p in ipairs(g.cells) do
-                    local y,k=boxCell(s,p)
-                    assert(y==ch.y and k==ch.k,"grant cell outside its chunk layer")
+                if g.search~=nil then
+                    -- Find-floor search: straight down one column of the chunk.
+                    local x,y,z=coords(g.route[#g.route])
+                    assert(ff and type(g.search)=="table" and integer(g.search.bottom,s.box.y0,s.box.y1-1)
+                        and ch.y==y-1,"invalid find-floor search grant")
+                    for i,p in ipairs(g.cells) do
+                        local cy,k=boxCell(s,p)
+                        assert(p==key(x,y-i,z) and k==ch.k and cy>=g.search.bottom,"search cell outside its column")
+                    end
+                else
+                    for _,p in ipairs(g.cells) do
+                        local y,k=boxCell(s,p)
+                        assert(y==ch.y and k==ch.k,"grant cell outside its chunk layer")
+                    end
                 end
+            elseif g.search~=nil or g.findFloor~=nil then error("find-floor needs an automatic quarry")
             end
         end
         ids[g.id]=true
@@ -344,6 +380,8 @@ function Queue.define(p)
     assert(integer(p.heading,0,3),"invalid heading")
     assert(integer(p.chunks,1,Queue.MAX_CHUNKS),"chunks must be 1 to "..Queue.MAX_CHUNKS)
     assert(integer(p.bottom,by-4096,by-1),"bottom must be below the bay")
+    assert(p.findFloor==nil or (type(p.findFloor)=="table" and integer(p.findFloor.maxDepth,2,4096)),
+        "invalid find-floor setting")
     local f,r=VEC[p.heading],VEC[(p.heading+1)%4]
     local n=p.chunks
     local w=16*n
@@ -366,6 +404,7 @@ function Queue.define(p)
     end
     local a={bay=p.bay,heading=p.heading,chunks=n,bottom=p.bottom,definer=p.worker,
         lane={},park={},parkCol={},infra={}}
+    if p.findFloor then a.findFloor,a.floors={maxDepth=p.findFloor.maxDepth},{} end
     local last=0
     for i=0,n*n-1 do
         local col=(i%n)*16+floor(i/n)
@@ -398,7 +437,7 @@ end
 
 function Queue.defineResult(s)
     local a=s.auto
-    return {seq=1,stage=a.park[1],heading=a.heading,bay=a.bay}
+    return {seq=1,stage=a.park[1],heading=a.heading,bay=a.bay,findFloor=copy(a.findFloor)}
 end
 
 
@@ -698,7 +737,9 @@ local function chunkPlan(s,used,stage,fuel)
 
     -- Route from the stage to a clear cell next to a workable cell of chunk k
     -- on layer t, then grow the assignment over that chunk layer.
-    local function plan(k,t,want)
+    local ff=a.findFloor
+    local fields=ff and {findFloor={maxDepth=ff.maxDepth}} or {}
+    local function plan(k,t,want,bottom)
         local cx,cz=floor((k-1)/n)*16,((k-1)%n)*16
         local ty=t<b.y1 and t+1 or t
         local function workable(xi,zi)
@@ -794,6 +835,17 @@ local function chunkPlan(s,used,stage,fuel)
         local dist=#route-1
         local cap=math.min(s.patchSize,math.floor((fuel-s.margin)/2)-dist)
         if cap<1 then return end
+        if bottom then
+            -- Find-floor search: the column straight down from the entry cell,
+            -- as deep as fuel and the search limit allow.
+            local cells={}
+            for y=t,bottom,-1 do
+                if #cells>=cap or at(first[1],y,first[3])~="u" or banned[id(first[1],y,first[3])] then break end
+                cells[#cells+1]=key(first[1]+b.x0,y,first[3]+b.z0)
+            end
+            return {route=route,cells=cells,fuelNeed=2*(dist+#cells)+s.margin,chunk={k=k,y=t},
+                search={bottom=bottom},findFloor=copy(fields.findFloor)}
+        end
         local cells,seen,list={},{[first[1]*W+first[3]]=true},{first}
         local i=1
         while list[i] and #cells<cap do
@@ -807,7 +859,8 @@ local function chunkPlan(s,used,stage,fuel)
             end
             i=i+1
         end
-        return {route=route,cells=cells,fuelNeed=2*(dist+#cells)+s.margin,chunk={k=k,y=t}}
+        return {route=route,cells=cells,fuelNeed=2*(dist+#cells)+s.margin,chunk={k=k,y=t},
+            findFloor=copy(fields.findFloor)}
     end
 
     -- Lane and parking first, so later turtles get somewhere to park.
@@ -856,11 +909,31 @@ local function chunkPlan(s,used,stage,fuel)
     local band
     if VEC[a.heading][1]~=0 then band=function(k) return floor(sz/16)==(k-1)%n end
     else band=function(k) return floor(sx/16)==floor((k-1)/n) end end
+    -- Find-floor: below the top layer (shared travel space), each chunk first
+    -- gets a search of one column. Its normal layers start at the floor found.
+    local searchBottom
+    if ff then
+        local _,by=coords(a.bay)
+        searchBottom=math.max(b.y0,by-ff.maxDepth)
+    end
     local candidates={}
     for k=1,n*n do
         if not busy[k] then
             local y=topLayer(k)
-            if y then candidates[#candidates+1]={k=k,y=y,own=band(k) and 0 or 1,d=distance(k)+(b.y1-y)} end
+            local c
+            if y and ff and y<b.y1 then
+                local f=a.floors[k]
+                if not f then c={k=k,y=b.y1-1,bottom=searchBottom}
+                elseif f.status=="searching" then
+                    local cx,_,cz=coords(f.at)
+                    c={k=k,y=f.y-1,bottom=searchBottom,
+                        want=function(xi,zi) return xi+b.x0==cx and zi+b.z0==cz end}
+                elseif f.status=="found" then c={k=k,y=y} end
+            elseif y then c={k=k,y=y} end
+            if c then
+                c.own,c.d=band(k) and 0 or 1,distance(k)+(b.y1-c.y)
+                candidates[#candidates+1]=c
+            end
         end
     end
     table.sort(candidates,function(p,q)
@@ -871,7 +944,7 @@ local function chunkPlan(s,used,stage,fuel)
     end)
     for _,c in ipairs(candidates) do
         if budget<=0 then break end
-        local grant=plan(c.k,c.y)
+        local grant=plan(c.k,c.y,c.want,c.bottom)
         if grant then return grant end
     end
 end
@@ -962,15 +1035,20 @@ function Queue:service(worker,seq,stage,fuel) return allocate(self,"service",wor
 -- Only call after the owner has durably disabled this assignment at its
 -- verified staging cell (no pending motion). Report only observed outcomes.
 -- Omitted cells remain unfinished. No heartbeat or timeout calls this.
-function Queue:finish(worker,seq,stage,id,evidence)
+-- A find-floor search reports the confirmed-air cells it entered (a prefix of
+-- its column) and, if it found one, floorY: the first diggable block, which
+-- must be the next column cell. That block is not dug or marked by the search.
+function Queue:finish(worker,seq,stage,id,evidence,floorY)
     local ok,why=checkRequest(self,worker,seq,stage)
     if not ok then return nil,why end
     if type(evidence)~="table" then return nil,"invalid_evidence" end
     local s=self.state
     local old=s.replay[worker]
+    -- Older finishes (no floor) keep the digest format they were saved with.
+    local proof=digest(evidence)..(floorY~=nil and (":floor="..tostring(floorY)) or "")
     if old and seq<=old.seq then
         if seq==old.seq and old.kind=="finish" and old.stage==stage and old.id==id
-            and old.digest==digest(evidence) then return {seq=seq,finished=id} end
+            and old.digest==proof then return {seq=seq,finished=id} end
         return nil,"stale_request"
     end
     local g=s.active[worker]
@@ -980,12 +1058,48 @@ function Queue:finish(worker,seq,stage,id,evidence)
     for p,v in pairs(evidence) do
         if not allowed[p] or (v~="clear" and v~="blocked") then return nil,"invalid_evidence" end
     end
+    local descended=0
+    if g.search then
+        -- Only confirmed air, in order from the top of the column.
+        local count=0
+        for _ in pairs(evidence) do count=count+1 end
+        while g.cells[descended+1] and evidence[g.cells[descended+1]]=="clear" do descended=descended+1 end
+        if count~=descended then return nil,"invalid_evidence" end
+        if floorY~=nil then
+            local below=g.cells[descended+1]
+            local _,y=coords(below or "")
+            if not below or floorY~=y then return nil,"invalid_evidence" end
+        end
+    elseif floorY~=nil then return nil,"invalid_evidence" end
     local nextState=copyState(s)
     for p,v in pairs(evidence) do workSet(nextState,p,v) end
+    if g.search then
+        local a,b=nextState.auto,nextState.box
+        local k=g.chunk.k
+        -- The column's top-layer cell; later segments enter from lower down.
+        local top=a.floors[k] and a.floors[k].at or g.route[#g.route]
+        local tx,_,tz=coords(top)
+        if floorY then
+            -- Everything above the floor in this chunk, except the searched
+            -- column, is skipped: never mined, never used as travel space.
+            local xi,zi=tx-b.x0,tz-b.z0
+            local i=(xi%16)*16+zi%16+1
+            local entry=("b"):rep(i-1).."c"..("b"):rep(256-i)
+            for y=b.y1-1,floorY+1,-1 do
+                assert(rawWork(nextState,key(tx,y,tz))=="clear","find-floor column is not clear")
+                ownLayer(nextState,y)[k]=entry
+            end
+            a.floors[k]={at=top,y=floorY,status="found"}
+        elseif descended>0 then
+            local _,low=coords(g.cells[descended])
+            a.floors[k]={at=top,y=low,
+                status=(descended==#g.cells and low==g.search.bottom) and "limit" or "searching"}
+        end
+    end
     nextState.active[worker]=nil
     promote(nextState)
     local response={seq=seq,finished=id}
-    nextState.replay[worker]={seq=seq,kind="finish",stage=stage,id=id,digest=digest(evidence)}
+    nextState.replay[worker]={seq=seq,kind="finish",stage=stage,id=id,digest=proof}
     return self:_publish(nextState,response)
 end
 
@@ -1005,7 +1119,8 @@ function Queue:join(worker,stage,fuel)
     local active=s.active[worker]
     if active then
         if active.relocate and not active.departed and active.route[1]==stage then
-            return {seq=s.replay[worker].seq,grant=copy(active),stage=home(active),heading=s.auto.heading}
+            return {seq=s.replay[worker].seq,grant=copy(active),stage=home(active),heading=s.auto.heading,
+                findFloor=copy(s.auto.findFloor)}
         end
         return nil,"already_working"
     end
@@ -1058,7 +1173,8 @@ function Queue:join(worker,stage,fuel)
     nextState.active[worker]=grant
     nextState.parked[worker]=slot
     nextState.replay[worker]={seq=seq,kind="join",stage=stage,fuel=fuel}
-    return self:_publish(nextState,{seq=seq,grant=grant,stage=slot,heading=s.auto.heading})
+    return self:_publish(nextState,{seq=seq,grant=grant,stage=slot,heading=s.auto.heading,
+        findFloor=copy(s.auto.findFloor)})
 end
 
 -- A serviced newcomer asks before its first move out of the bay. Until this

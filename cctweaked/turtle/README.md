@@ -345,11 +345,37 @@ wget https://raw.githubusercontent.com/tucker19/minecraft_scripts/main/cctweaked
 
 ### Kick it off
 
-1. Dashboard computer: `swarm_coordinator`. It waits for the first turtle. To keep the dashboard on the same computer, run `bg swarm_coordinator` and then start `turtle_wireless_dash` as usual.
+1. Dashboard computer: `swarm_coordinator` (or `swarm_coordinator --find-floor`, see below). It waits for the first turtle. To keep the dashboard on the same computer, run `bg swarm_coordinator` and then start `turtle_wireless_dash` as usual.
 2. First turtle, in the bay facing the quarry: `chunk_dig_swarm new 1`. The number is the chunk width (1 to 9; the quarry is that many chunks on each side, so 9 is a 9x9-chunk quarry). It also sets the turtle limit: one turtle per chunk. The coordinator refuses sizes its disk cannot hold, see Size limits below. An optional second number sets the bottom Y (default `-64`), for example `chunk_dig_swarm new 2 10`.
 3. Every later turtle: place it in the bay, in any facing and with no fuel, and run `chunk_dig_swarm`. It finds the barrel by turning in place, unloads and refuels from the barrel, drives the lane to the next free parking spot, and starts mining. Add one turtle at a time. If the bay is busy, or no parking spot has been dug yet, it says so and does nothing: lift it out and try again shortly. Once every chunk has a turtle, it says the quarry is full.
 
 What the first turtle does: it checks GPS, the barrel behind it, and the wired dock. If its fuel is under 100, it takes coal blocks from the barrel. It then digs and moves one block down and one block forward, without turning, so GPS reveals its facing. It reports the bay, facing, and chunk count to the coordinator, which builds the quarry ledger. That second cell becomes its parking spot. The turtle never treats a later position as a new home.
+
+### Start each chunk lower with --find-floor (optional)
+
+This is the swarm version of `chunk_dig --find-floor`. The coordinator owns the setting. You never set it on a turtle. It applies to one quarry and is off unless you add it when you create that quarry:
+
+```text
+swarm_coordinator --find-floor
+```
+
+Then start the first turtle as usual, for example `chunk_dig_swarm new 2` or `chunk_dig_swarm new 2 10`. `swarm_coordinator run --find-floor` also works. The flag is accepted only with `run` and only before a quarry exists. It is refused with `status`, `init`, `enable-station`, a config path, a repeated flag, or any other `--` option. Plain `swarm_coordinator` with no flag creates a normal quarry, exactly as before.
+
+**Warning: only each chunk's starting column is checked.** Before saving anything, the coordinator prints this warning and asks you to type `yes`. Any other answer stops with `--find-floor not confirmed; nothing was saved`. Confirming saves the setting in `/.chunk_dig_swarm_coordinator_find_floor` until the first turtle defines the quarry. Then it moves into the quarry ledger (`/.chunk_dig_swarm_coordinator`) and that file is deleted. A reboot before then, including the plain `swarm_coordinator` startup tab, keeps the setting without asking again. Running `swarm_coordinator --find-floor` again prints `already confirmed`. Turtles never prompt.
+
+How it works:
+
+- The top layer (the row one below the bay, with the lane and parking spots) is always mined normally.
+- Below that, each chunk gets one search. A turtle drops down one column of that chunk: the first top-layer cell of that chunk the coordinator's route reaches. For a one-chunk quarry that is the first parking spot. The turtle moves only through confirmed air (`No block to inspect`) and stops at the first diggable block, without digging it. That block's level becomes the chunk's first normal layer, and the chunk is mined full-width from there down to the bottom Y.
+- Everything else in that chunk between the top layer and the floor is recorded as skipped and is never mined, even if it holds blocks. The search does not survey the chunk. Use this only above open pits or caves where that is acceptable.
+- The bay, the barrel, parking spots, chunk boundaries, coordinates, and each turtle's home do not change. Service trips during a search climb the recorded column and use the normal lane and bay.
+- Search depth: at most 384 blocks below the bay, and never past the bottom Y. The limit is saved with the quarry. If a chunk is still air at the limit, the turtle returns and reports `find_floor_limit`. Nothing below the top layer of that chunk is mined, and status shows `STOPPED: search limit reached`. Other chunks continue.
+- Liquids, protected blocks (bedrock, Allthemodium-family ores, storage), inspection errors, and unexpected results pause the search with `find_floor_paused`. The turtle retries in place, and none of these is taken as the floor. Another turtle below gets the usual wait-and-recheck, and the turtle never digs it. A failed move is retried and never counts as progress.
+- Each assignment carries the setting, so later turtles inherit it when they join. Workers ignore any local or earlier value. A long column is searched in segments of up to 256 blocks. Each descent is a journaled move, so after a reboot or chunk unload the turtle resumes at the saved cell. A finished segment, or a found floor, is saved by the coordinator and never searched again. A search that is blocked, interrupted, or stopped at the limit is never reported as mined.
+- `swarm_coordinator status` prints `Find-floor: on, up to 384 blocks below the bay; only each chunk's starting column is checked` (or `off`) and one line per chunk, for example `chunk 1: mining started at y=-6 (column x=0 z=-1; y=-5..-2 skipped outside it)`. `chunk_dig_swarm status` on a turtle shows its current search.
+- Resume with plain `swarm_coordinator` (the startup tab does this) and `chunk_dig_swarm` on turtles. Do not add `--find-floor` to an existing quarry; the coordinator refuses with `only applies when creating a new quarry`. To change the setting, start a new quarry.
+
+**Update every computer first.** A find-floor quarry needs the updated `chunk_dig_swarm.lua` and `swarm_common.lua` on every turtle, and the updated `swarm_coordinator.lua`, `swarm_patch_queue.lua`, and `swarm_common.lua` on the coordinator. A turtle running an older `chunk_dig_swarm` is refused with `This quarry uses find-floor; update chunk_dig_swarm (and swarm_common) on this turtle first` and gets no work. Quarries without find-floor still accept older turtles.
 
 ### Reboots and chunk unloads
 

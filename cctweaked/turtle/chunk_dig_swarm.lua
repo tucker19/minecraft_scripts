@@ -3,15 +3,24 @@
 -- Recovery and inspection:                             chunk_dig_swarm resume|status|resolve before|after
 -- Startup hook (added automatically):                  chunk_dig_swarm auto
 -- Advanced manual manifest: chunk_dig_swarm start with /chunk_dig_swarm.json.
+-- Find-floor is set on the coordinator (swarm_coordinator --find-floor) and
+-- arrives with each assignment; this program has no flag or prompt for it.
 -- Never opens standalone state.
 local mode,choice,extra=...
 assert(turtle,"Run chunk_dig_swarm on a mining turtle")
 local usage="Usage: chunk_dig_swarm new <chunks> [bottomY] | join | resume | status | resolve before|after"
+for _,a in ipairs({...}) do
+    if a=="--find-floor" then error("--find-floor is set on the coordinator: swarm_coordinator --find-floor (new quarries only)",0) end
+end
 assert(mode==nil or ({new=true,join=true,start=true,resume=true,status=true,resolve=true,auto=true})[mode],usage)
 assert(not fs.exists("/.chunk_dig"),"Standalone quarry save exists; swarm will not touch it")
 local M=assert(loadfile(fs.combine(fs.getDir(shell.getRunningProgram()),"swarm_common.lua")))()
 local DIR,SETUP,MANUAL="/.chunk_dig_swarm","/.chunk_dig_swarm_setup","/chunk_dig_swarm.json"
 local headings={north=0,east=1,south=2,west=3}
+-- Sent with every request, so the coordinator never gives a find-floor search
+-- to a worker that would treat it as ordinary digging.
+local CAPS={findFloor=1}
+local SEARCH_RETRY=5
 local me=os.getComputerID()
 local function locate()
     local x,y,z=gps.locate(2)
@@ -84,6 +93,13 @@ if mode=="status" then
     if s.motion then print(("Pending %s: %s -> %s, heading %s -> %s"):format(
         s.motion.op,s.motion.from,s.motion.to,dir(s.heading),dir(s.motion.heading or s.heading))) end
     if s.request then print("Pending "..s.request.kind.." #"..s.request.seq) end
+    local g=s.grant
+    if g and g.search then
+        local _,y=M.xyz(g.route[#g.route])
+        print(("Find-floor search of chunk %d: column below %s, down to y=%d (only this column is checked)")
+            :format(g.chunk.k,g.route[#g.route],g.search.bottom))
+        if s.floor then print("Floor found at y="..s.floor.."; returning to report it") end
+    elseif g and g.findFloor then print("Find-floor: on for this quarry (set by the coordinator)") end
     return
 end
 
@@ -149,9 +165,11 @@ local function report(force)
         swarm={quarryId=s.quarryId,assignmentId=s.grant and s.grant.id,
             area=s.grant and (s.grant.relocate and ("moving to parking "..s.stage)
                 or s.grant.station and ("service bay "..s.grant.route[#s.grant.route])
+                or s.grant.search and ("chunk "..s.grant.chunk.k.." find-floor column below "..s.grant.route[#s.grant.route])
                 or s.grant.chunk and ("chunk "..s.grant.chunk.k.." layer "..s.grant.chunk.y..": "..#s.grant.cells.." cells")
                 or (s.grant.cells[1].." +"..(#s.grant.cells-1).." cells")),
-            waitingReason=reason}
+            findFloor=s.grant and s.grant.findFloor~=nil or nil,
+            floorY=s.floor,waitingReason=reason}
     },M.telemetry)
 end
 
@@ -168,7 +186,7 @@ local function rpc(request)
     local token=("%.0f:%.0f"):format(s.boot,tokenCounter)
     local msg={}
     for k,v in pairs(request) do msg[k]=v end
-    msg.token,msg.stage=token,s.stage
+    msg.token,msg.stage,msg.caps=token,s.stage,CAPS
     rednet.send(c.coordinator,M.envelope(c,msg),M.protocol)
     local deadline=os.clock()+3
     while os.clock()<deadline do
@@ -213,6 +231,18 @@ local function checkGrant(g)
         assert(#g.cells>=1 and type(reserve)=="number" and reserve%1==0 and reserve>=0
             and g.fuelNeed>=2*(#g.route-1+#g.cells)+reserve,"invalid mining grant")
     end
+    -- The quarry's find-floor setting comes only from the assignment.
+    assert(g.findFloor==nil or (not g.station and not g.relocate and type(g.findFloor)=="table"
+        and type(g.findFloor.maxDepth)=="number" and g.findFloor.maxDepth%1==0),"invalid find-floor setting")
+    if g.search~=nil then
+        -- One column straight down from the route's end, never past bottom.
+        assert(g.findFloor and type(g.search)=="table" and type(g.search.bottom)=="number"
+            and g.search.bottom%1==0 and type(g.chunk)=="table","invalid find-floor search")
+        local x,y,z=M.xyz(g.route[#g.route])
+        for i,p in ipairs(g.cells) do
+            assert(p==M.key(x,y-i,z) and y-i>=g.search.bottom,"find-floor search outside its column")
+        end
+    end
     local used={}
     for i,p in ipairs(g.route) do
         M.xyz(p); assert(not used[p],"overlapping route")
@@ -242,6 +272,8 @@ local function sameGrant(a,b)
         or (a.station~=nil)~=(b.station~=nil) or a.relocate~=b.relocate
         or #a.route~=#b.route or #a.cells~=#b.cells then return false end
     if a.station and (a.station.facing~=b.station.facing or a.station.fuelTarget~=b.station.fuelTarget) then return false end
+    if (a.findFloor and a.findFloor.maxDepth)~=(b.findFloor and b.findFloor.maxDepth)
+        or (a.search and a.search.bottom)~=(b.search and b.search.bottom) then return false end
     for i,p in ipairs(a.route) do if b.route[i]~=p then return false end end
     for i,p in ipairs(a.cells) do if b.cells[i]~=p then return false end end
     return true
@@ -344,6 +376,61 @@ local function step(to,mine,back)
             end
             announce("blocked","Move failed at "..to,"move_failed"); sleep(5)
         end
+    end
+end
+
+-- Find-floor search, matching chunk_dig --find-floor: each dispatch inspects
+-- below once and makes at most one journaled move. Only confirmed air ("No
+-- block to inspect") is entered; that move is the cell's clear evidence. The
+-- first diggable block is the floor: it is reported, not dug, and the normal
+-- chunk layers start there. Liquids, protected blocks and uncertain results
+-- pause in place and are never taken as the floor. A failed move is retried.
+local function isLiquid(b)
+    local n=b.name
+    if n:find("water") or n:find("lava") or n:find("fluid") or n:find("liquid") then return true end
+    if type(b.state)=="table" and (b.state.level~=nil or b.state.waterlogged==true) then return true end
+    if type(b.tags)=="table" then
+        for tag in pairs(b.tags) do
+            local t=tostring(tag)
+            if t:find("water") or t:find("lava") or t:find("fluid") then return true end
+        end
+    end
+    return false
+end
+local function searchPause(why)
+    announce("find_floor_paused",why,"find_floor_paused")
+    sleep(SEARCH_RETRY)
+end
+local function searchStep(g,to)
+    local _,y=M.xyz(to)
+    local where=("chunk %d at y=%d"):format(g.chunk.k,y)
+    local ok,present,b,waited=pcall(inspect,"Down")
+    if not ok then
+        if tostring(present):find("Terminated") then error(present,0) end
+        return searchPause("cannot inspect below, "..where..": "..tostring(present))
+    end
+    if waited then return end -- another turtle: rechecked from the dispatcher
+    if present then
+        if type(b)~="table" or type(b.name)~="string" then
+            return searchPause("uncertain inspection result below, "..where)
+        end
+        if isLiquid(b) then return searchPause("liquid below, "..where..": "..b.name.."; not treated as the floor") end
+        if protected(b) then
+            return searchPause("protected block below, "..where..": "..b.name.."; not treated as the floor")
+        end
+        s.floor,s.returning=y,true; commit(s)
+        announce("finding_start_depth",("floor found in chunk %d at y=%d (%s); returning to report it")
+            :format(g.chunk.k,y,b.name))
+        return
+    end
+    if b~="No block to inspect" then
+        return searchPause("uncertain inspection result below, "..where..": "..tostring(b))
+    end
+    announce("finding_start_depth",("chunk %d: confirmed air, descending to y=%d (search limit y=%d)")
+        :format(g.chunk.k,y,g.search.bottom))
+    if not motion("down",to,nil,false,true) then
+        local _,_,paused=inspect("Down")
+        if not paused then announce("blocked","Find-floor descent failed at "..to.."; retrying","move_failed"); sleep(5) end
     end
 end
 
@@ -661,7 +748,7 @@ end
 local function setupRpc(msg)
     tokenCounter=tokenCounter+1
     local token=("setup%.0f:%.0f"):format(s.boot,tokenCounter)
-    local out={version=1,token=token}
+    local out={version=1,token=token,caps=CAPS}
     for k,v in pairs(msg) do out[k]=v end
     rednet.send(s.coordinator,out,M.protocol)
     local deadline=os.clock()+3
@@ -760,6 +847,10 @@ local function setupNew()
     end
     assert(result.seq==1 and result.stage==here and result.heading==h,"coordinator defined a different quarry")
     finishSetup(result,ident,nil,h)
+    if result.findFloor then
+        print("Coordinator find-floor: on. Each chunk below the top layer starts at the first diggable block"
+            .." found down its starting column; only that column is checked")
+    end
     print("Quarry defined. Add more turtles by placing them in the bay at "..M.key(bx,by,bz)
         .." and running chunk_dig_swarm")
     return true
@@ -797,6 +888,7 @@ local function setupJoin()
     end
     for _=1,hits[1] do turtle.turnRight() end
     finishSetup(result,ident,g,headings[g.station.facing])
+    if result.findFloor then print("This quarry uses find-floor (set on the coordinator); assignments carry it") end
     print("Joined swarm; moving to parking "..s.stage.." after refuelling")
     return true
 end
@@ -857,8 +949,17 @@ local function checkTrail()
         end
     end
     if not g then
-        assert(#s.trail==1 and not s.motion,"saved motion without assignment")
+        assert(#s.trail==1 and not s.motion and s.floor==nil,"saved motion without assignment")
         return
+    end
+    if s.floor~=nil then
+        -- The floor is the column cell right below the deepest confirmed air.
+        local valid=false
+        for i,p in ipairs(g.search and s.returning and g.cells or {}) do
+            local _,y=M.xyz(p)
+            if y==s.floor and not s.outcomes[p] and (i==1 or s.outcomes[g.cells[i-1]]=="clear") then valid=true end
+        end
+        assert(valid,"invalid saved find-floor result")
     end
     if relocating then
         -- Bay -> lane -> parking, then the trail collapses to the parking cell.
@@ -943,7 +1044,7 @@ while true do
                 assert(s.grant and reply.finished==s.grant.id,"wrong finish acknowledgement")
                 if s.stationComplete then s.lastStationFuel=turtle.getFuelLevel() end
                 s.bayVerified,s.stationComplete,s.departed=nil,nil,nil
-                s.grant,s.outcomes,s.returning,children=nil,nil,nil,nil
+                s.grant,s.outcomes,s.returning,s.floor,children=nil,nil,nil,nil,nil
             elseif reply.grant then
                 assert(not s.grant and (reply.grant.station~=nil)==(s.request.kind=="service"),
                     "unexpected grant type or existing assignment")
@@ -1009,7 +1110,8 @@ while true do
         if not connected and not s.returning then s.returning=true; commit(s) end
         if not s.returning and ((#s.trail==1 and fuel()<g.fuelNeed)
                 or (g.station and #s.trail<#g.route and fuel()<#s.trail+1)
-                or (not g.station and (not emptySlot() or fuel()<#s.trail+1+(g.serviceReserve or 0)))) then
+                or (not g.station and ((not g.search and not emptySlot())
+                    or fuel()<#s.trail+1+(g.serviceReserve or 0)))) then
             s.returning=true; commit(s)
         end
         if s.returning then
@@ -1020,7 +1122,7 @@ while true do
             elseif face(heading) then
                 assert(locate()==s.stage,"GPS cannot verify return to staging")
                 -- A pending FINISH disarms movement before the coordinator may release.
-                request("finish",{id=g.id,evidence=s.outcomes})
+                request("finish",{id=g.id,evidence=s.outcomes,floor=s.floor})
             end
         else
             local index=#s.trail
@@ -1029,6 +1131,17 @@ while true do
                 step(g.route[index+1],false,false)
             elseif g.station then
                 stationStep(g)
+            elseif g.search then
+                local nextCell=g.cells[index-#g.route+1]
+                if nextCell then searchStep(g,nextCell)
+                else
+                    local _,y=M.xyz(pos())
+                    if y==g.search.bottom then
+                        announce("find_floor_paused",("chunk %d: only air down to the search limit at y=%d;"
+                            .." nothing below the top layer will be mined there"):format(g.chunk.k,y),"find_floor_limit")
+                    end
+                    s.returning=true; commit(s)
+                end
             else
                 local nextCell
                 for _,p in ipairs(children[pos()] or {}) do if not s.outcomes[p] then nextCell=p; break end end
