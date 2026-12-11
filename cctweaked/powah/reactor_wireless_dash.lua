@@ -174,7 +174,8 @@ local function receiveTelemetry(sender, message)
         "fuel",
         "carbon",
         "redstone",
-        "temperature"
+        "temperature",
+        "coolant"
     }) do
         if finite(message[field]) then
             data[field] = message[field]
@@ -184,6 +185,8 @@ local function receiveTelemetry(sender, message)
     if type(message.running) == "boolean" then
         data.running = message.running
     end
+
+    data.kind = message.kind == "thermo" and "thermo" or "reactor"
 
     latest[data.name] = data
 end
@@ -246,14 +249,22 @@ local function makeSnapshot()
                 "fuel",
                 "carbon",
                 "redstone",
-                "temperature"
+                "temperature",
+                "coolant",
+                "kind"
             }) do
                 data[field] = cached[field]
             end
 
             snapshot.totals.online = snapshot.totals.online + 1
 
-            if cached.running == true then
+            -- Thermo generators report no running state; show them as THERMO.
+            if cached.kind == "thermo" then
+                data.status = "thermo"
+                data.statusText = "THERMO"
+                data.color = colors.cyan
+
+            elseif cached.running == true then
                 data.status = "active"
                 data.statusText = "ACTIVE"
                 data.color = colors.lime
@@ -490,7 +501,9 @@ local function drawDashboard(snapshot)
             line("Max: " .. energy(data.capacity), colors.gray)
         end
 
-        if columnWidth >= 36 and bottom - top + 1 >= 8 then
+        if data.kind == "thermo" then
+            line("Coolant: " .. value(data.coolant) .. " mB")
+        elseif columnWidth >= 36 and bottom - top + 1 >= 8 then
             line("Fuel: " .. value(data.fuel))
             line("Carbon: " .. value(data.carbon))
             line("Redstone: " .. value(data.redstone))

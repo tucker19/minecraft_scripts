@@ -15,8 +15,16 @@ local TEXT_SCALE = 0.5
 -- Peripheral types this bank monitors.
 local TYPES = {
     "uraninite_reactor",
-    "thermo_generator",
+    "thermo",
 }
+
+-- Older CC builds lack colors.toBlit; fall back to computing the blit hex digit.
+local toBlit = colors.toBlit or function(color)
+    return string.format("%x", math.floor(math.log(color) / math.log(2) + 0.5))
+end
+
+-- Lua 5.3+ folds atan2 into math.atan(y, x).
+local atan2 = math.atan2 or math.atan
 
 -- Set this to the actual capacity method if automatic detection fails.
 local CAPACITY_METHOD = nil
@@ -115,9 +123,14 @@ while true do
     for _, name in ipairs(names) do
         local device = peripheral.wrap(name)
         local data = {name = name, connected = device ~= nil}
+        data.kind = peripheral.hasType(name, "thermo") and "thermo" or "reactor"
 
-        if device then
-            data.stored = read(device, {"getStoredEnergy"})
+        if device and data.kind == "thermo" then
+            data.stored = read(device, {"getStoredEnergy", "getEnergy"})
+            data.capacity = getCapacity(device, name)
+            data.coolant = read(device, {"getCoolantInTank"})
+        elseif device then
+            data.stored = read(device, {"getStoredEnergy", "getEnergy"})
             data.capacity = getCapacity(device, name)
             data.running = read(device, {"isRunning"})
             data.fuel = read(device, {"getFuel"})
@@ -141,12 +154,20 @@ while true do
         reactors[#reactors + 1] = data
     end
 
+    -- Number reactors and thermos separately: Reactor 1.., Thermo 1..
+    local kindCount = {}
+    for _, data in ipairs(reactors) do
+        kindCount[data.kind] = (kindCount[data.kind] or 0) + 1
+        data.index = kindCount[data.kind]
+    end
+
     -- Broadcast each reactor to the wireless dashboard.
     -- Names are assigned here, on the wired computer.
     if wirelessModem then
-        for index, data in ipairs(reactors) do
+        for _, data in ipairs(reactors) do
             rednet.broadcast({
-                name        = BANK_NAME .. " R" .. index,
+                name        = BANK_NAME .. (data.kind == "thermo" and " T" or " R") .. data.index,
+                kind        = data.kind,
                 connected   = data.connected,
                 stored      = data.stored,
                 capacity    = data.capacity,
@@ -155,6 +176,7 @@ while true do
                 carbon      = data.carbon,
                 redstone    = data.redstone,
                 temperature = data.temperature,
+                coolant     = data.coolant,
             }, PROTOCOL)
         end
     end
@@ -167,7 +189,15 @@ while true do
         )
     end
 
-    local width, height = screen.getSize()
+    -- A monitor that was broken or detached makes getSize() error or return
+    -- nothing, which crashed the frame loop below (the old line 183).
+    local sizeOk, width, height = pcall(screen.getSize)
+    if not sizeOk or type(width) ~= "number" or type(height) ~= "number" then
+        screen = peripheral.find("monitor") or term.current()
+        if screen.setTextScale then pcall(screen.setTextScale, TEXT_SCALE) end
+        width, height = screen.getSize()
+        previousWidth = nil
+    end
 
     if width ~= previousWidth or height ~= previousHeight then
         screen.setBackgroundColor(colors.black)
@@ -177,8 +207,8 @@ while true do
     end
 
     local frame = {}
-    local black = colors.toBlit(colors.black)
-    local white = colors.toBlit(colors.white)
+    local black = toBlit(colors.black)
+    local white = toBlit(colors.white)
 
     for y = 1, height do
         frame[y] = {text = {}, fg = {}, bg = {}}
@@ -194,7 +224,7 @@ while true do
         if y < 1 or y > height then return end
 
         message = tostring(message)
-        local fg = colors.toBlit(color or colors.white)
+        local fg = toBlit(color or colors.white)
         local length = math.min(#message, limit or #message)
 
         for i = 1, length do
@@ -214,13 +244,13 @@ while true do
         end
 
         frame[y].text[x] = " "
-        frame[y].bg[x] = colors.toBlit(color)
+        frame[y].bg[x] = toBlit(color)
     end
 
     text(1, 1, BANK_NAME, colors.cyan, width)
     text(
         1, 2,
-        "Reactors: " .. #reactors
+        "Devices: " .. #reactors
             .. "  |  Display: " .. width .. "x" .. height,
         colors.gray,
         width
@@ -272,15 +302,19 @@ while true do
             end
         end
 
-        local status = "N/A"
-        local statusColor = colors.gray
+        if data.kind == "thermo" then
+            line("Thermo " .. data.index, colors.cyan)
+        else
+            local status = "N/A"
+            local statusColor = colors.gray
 
-        if type(data.running) == "boolean" then
-            status = data.running and "RUNNING" or "IDLE"
-            statusColor = data.running and colors.lime or colors.orange
+            if type(data.running) == "boolean" then
+                status = data.running and "RUNNING" or "IDLE"
+                statusColor = data.running and colors.lime or colors.orange
+            end
+
+            line("Reactor " .. data.index .. " - " .. status, statusColor)
         end
-
-        line("Reactor " .. index .. " - " .. status, statusColor)
         line("Stored: " .. energy(data.stored))
 
         if type(data.stored) == "number"
@@ -296,7 +330,9 @@ while true do
             line("Max: N/A", colors.gray)
         end
 
-        if leftWidth >= 36 and rowsAvailable >= 8 then
+        if data.kind == "thermo" then
+            line("Coolant: " .. value(data.coolant) .. " mB")
+        elseif leftWidth >= 36 and rowsAvailable >= 8 then
             line("Fuel: " .. value(data.fuel))
             line("Carbon: " .. value(data.carbon))
             line("Redstone: " .. value(data.redstone))
@@ -319,7 +355,7 @@ while true do
     end
 
     if #reactors == 0 then
-        text(1, 4, "No reactors found.", colors.red, leftWidth)
+        text(1, 4, "No reactors or thermos found.", colors.red, leftWidth)
         text(1, 5, "Check wired connections.", colors.gray, leftWidth)
     end
 
@@ -375,7 +411,7 @@ while true do
                 local distance = math.sqrt(dx * dx + dy * dy)
 
                 if distance >= 0.64 and distance <= 1 then
-                    local angle = math.atan2(dx, -dy)
+                    local angle = atan2(dx, -dy)
 
                     if angle < 0 then
                         angle = angle + 2 * math.pi

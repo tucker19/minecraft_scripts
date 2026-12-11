@@ -182,6 +182,9 @@ local function draw()
             elseif data.status == "idle_charged" then
                 status = "CHARGED"
                 color = colors.yellow
+            elseif data.status == "thermo" then
+                status = "THERMO"
+                color = colors.cyan
             elseif data.status == "inactive" then
                 status = "INACTIVE"
                 color = colors.red
