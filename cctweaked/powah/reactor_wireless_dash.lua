@@ -157,7 +157,23 @@ local function updateScale(count)
     screen.clear()
 end
 
-local function receiveTelemetry(sender, message)
+local receiveTelemetry
+
+-- Banks send all their devices in one "bank_batch" message per pass.
+local function receiveBatch(sender, message)
+    for _, device in ipairs(message.devices) do
+        if type(device) == "table" then
+            if device.interval == nil then device.interval = message.interval end
+            receiveTelemetry(sender, device)
+        end
+    end
+end
+
+function receiveTelemetry(sender, message)
+    if type(message) == "table" and type(message.devices) == "table" then
+        return receiveBatch(sender, message)
+    end
+
     if type(message) ~= "table"
         or type(message.name) ~= "string"
     then

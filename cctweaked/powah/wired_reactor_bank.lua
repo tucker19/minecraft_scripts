@@ -179,11 +179,15 @@ while true do
         return data
     end
 
-    local tasks = {}
-    for i, name in ipairs(names) do
-        tasks[i] = function() reactors[i] = readDevice(name) end
-    end
-    if #tasks > 0 then
+    -- Each in-flight call queues a task_complete event, and a computer only
+    -- holds 256 events, so read in groups instead of all at once.
+    local GROUP = 64
+    for start = 1, #names, GROUP do
+        local tasks = {}
+        for i = start, math.min(#names, start + GROUP - 1) do
+            local name = names[i]
+            tasks[#tasks + 1] = function() reactors[i] = readDevice(name) end
+        end
         parallel.waitForAll((table.unpack or unpack)(tasks))
     end
 
@@ -209,11 +213,17 @@ while true do
         data.index = kindCount[data.kind]
     end
 
-    -- Broadcast each reactor to the wireless dashboard.
-    -- Names are assigned here, on the wired computer.
+    -- Send every device in ONE message per pass. A computer only queues 256
+    -- events and each rednet message uses two, so one message per device
+    -- (160 thermos = ~320 events) made the dashboard drop readings, which
+    -- then showed as OFFLINE. Names are assigned here, on the wired computer.
     if wirelessModem then
+        local interval = REFRESH_SECONDS
+            + (os.epoch("utc") - cycleStart) / 1000
+        local batch = {}
+
         for _, data in ipairs(reactors) do
-            rednet.broadcast({
+            batch[#batch + 1] = {
                 name        = BANK_NAME .. (data.kind == "thermo" and " T" or " R") .. data.index,
                 kind        = data.kind,
                 connected   = data.connected,
@@ -226,10 +236,16 @@ while true do
                 temperature = data.temperature,
                 coolant     = data.coolant,
                 -- Lets the dashboard size its offline timeout to this bank.
-                interval    = REFRESH_SECONDS
-                    + (os.epoch("utc") - cycleStart) / 1000,
-            }, PROTOCOL)
+                interval    = interval,
+            }
         end
+
+        rednet.broadcast({
+            type = "bank_batch",
+            bank = BANK_NAME,
+            interval = interval,
+            devices = batch,
+        }, PROTOCOL)
     end
 
     local fraction
@@ -359,16 +375,34 @@ while true do
         end
         if page > pages then page = 1 end
 
-        if pages > 1 then
-            local label = "Devices: " .. #reactors .. "  |  Page " .. page .. "/" .. pages
-            text(1, 2, label .. string.rep(" ", width), colors.yellow, width)
+
+        -- List devices needing attention first: unreadable, no coolant.
+        local order, problems, thermos, noCoolant = {}, {}, 0, 0
+        for _, data in ipairs(reactors) do
+            local bad = not data.connected or type(data.stored) ~= "number"
+            if data.kind == "thermo" then
+                thermos = thermos + 1
+                if data.coolant == 0 then
+                    noCoolant = noCoolant + 1
+                    bad = true
+                end
+            end
+            if bad then problems[#problems + 1] = data else order[#order + 1] = data end
         end
+        for i = #problems, 1, -1 do table.insert(order, 1, problems[i]) end
+
+        local summary = "R:" .. (#reactors - thermos) .. " T:" .. thermos
+            .. "  Problems:" .. #problems
+            .. (noCoolant > 0 and (" (no coolant " .. noCoolant .. ")") or "")
+            .. (pages > 1 and ("  Pg " .. page .. "/" .. pages) or "")
+        text(1, 2, summary .. string.rep(" ", width),
+            #problems > 0 and colors.orange or colors.lime, width)
 
         local first = (page - 1) * perPage + 1
-        local last = math.min(#reactors, first + perPage - 1)
+        local last = math.min(#order, first + perPage - 1)
 
         for i = first, last do
-            local data = reactors[i]
+            local data = order[i]
             local slot = i - first
             local x = 1 + math.floor(slot / rowsPerColumn) * (columnWidth + 1)
             local y = contentTop + slot % rowsPerColumn
