@@ -11,12 +11,35 @@ end
 
 local REFRESH_SECONDS = 2
 local TEXT_SCALE = 0.5
+local PAGE_SECONDS = 6
 
--- Peripheral types this bank monitors.
+-- Peripheral types this bank monitors. Advanced Peripherals documents the
+-- reactor as "uraniniteReactor"; older scripts used "uraninite_reactor".
+-- Any "powah:...reactor..." type is also treated as a reactor.
 local TYPES = {
+    "uraniniteReactor",
     "uraninite_reactor",
     "thermo",
 }
+
+local function deviceKind(name)
+    if peripheral.hasType(name, "thermo") then
+        return "thermo"
+    end
+
+    for _, ptype in ipairs(TYPES) do
+        if peripheral.hasType(name, ptype) then
+            return "reactor"
+        end
+    end
+
+    for _, ptype in ipairs({peripheral.getType(name)}) do
+        ptype = tostring(ptype):lower()
+        if ptype:find("^powah:") and ptype:find("reactor") then
+            return "reactor"
+        end
+    end
+end
 
 -- Older CC builds lack colors.toBlit; fall back to computing the blit hex digit.
 local toBlit = colors.toBlit or function(color)
@@ -47,6 +70,7 @@ screen.clear()
 
 local previousRows = {}
 local previousWidth, previousHeight = screen.getSize()
+local page, pageStarted = 1, os.epoch("utc")
 
 local function read(device, methods)
     for _, method in ipairs(methods) do
@@ -105,25 +129,38 @@ end
 while true do
     local names = {}
 
+    local cycleStart = os.epoch("utc")
+    local kinds = {}
+
     for _, name in ipairs(peripheral.getNames()) do
-        for _, ptype in ipairs(TYPES) do
-            if peripheral.hasType(name, ptype) then
-                names[#names + 1] = name
-                break
-            end
+        local kind = deviceKind(name)
+        if kind then
+            names[#names + 1] = name
+            kinds[name] = kind
         end
     end
 
-    table.sort(names)
+    -- Natural order so reactor_2 sorts before reactor_10.
+    table.sort(names, function(a, b)
+        local pa, na = a:match("^(.-)(%d+)$")
+        local pb, nb = b:match("^(.-)(%d+)$")
+        if pa and pb and pa == pb then
+            return tonumber(na) < tonumber(nb)
+        end
+        return a < b
+    end)
 
     local reactors = {}
     local totalStored, totalCapacity = 0, 0
     local storedCount, capacityCount = 0, 0
 
-    for _, name in ipairs(names) do
+    -- Each peripheral call waits for a server tick, so reading devices one
+    -- after another took longer than the dashboard's offline timeout once
+    -- many were attached. Read every device at the same time instead.
+    local function readDevice(name)
         local device = peripheral.wrap(name)
         local data = {name = name, connected = device ~= nil}
-        data.kind = peripheral.hasType(name, "thermo") and "thermo" or "reactor"
+        data.kind = kinds[name]
 
         if device and data.kind == "thermo" then
             data.stored = read(device, {"getStoredEnergy", "getEnergy"})
@@ -139,6 +176,18 @@ while true do
             data.temperature = read(device, {"getTemperature"})
         end
 
+        return data
+    end
+
+    local tasks = {}
+    for i, name in ipairs(names) do
+        tasks[i] = function() reactors[i] = readDevice(name) end
+    end
+    if #tasks > 0 then
+        parallel.waitForAll((table.unpack or unpack)(tasks))
+    end
+
+    for _, data in ipairs(reactors) do
         if type(data.stored) == "number" then
             totalStored = totalStored + data.stored
             storedCount = storedCount + 1
@@ -151,7 +200,6 @@ while true do
             end
         end
 
-        reactors[#reactors + 1] = data
     end
 
     -- Number reactors and thermos separately: Reactor 1.., Thermo 1..
@@ -177,6 +225,9 @@ while true do
                 redstone    = data.redstone,
                 temperature = data.temperature,
                 coolant     = data.coolant,
+                -- Lets the dashboard size its offline timeout to this bank.
+                interval    = REFRESH_SECONDS
+                    + (os.epoch("utc") - cycleStart) / 1000,
             }, PROTOCOL)
         end
     end
@@ -287,7 +338,77 @@ while true do
     local availableHeight = height - contentTop + 1
     local count = math.max(1, #reactors)
 
-    for index, data in ipairs(reactors) do
+    -- With many devices the even split leaves 1-3 rows each, which hid
+    -- every reading. Switch to one line per device, in columns and pages.
+    local compact = #reactors > 0
+        and math.floor(availableHeight / count) < 4
+
+    if compact then
+        local columnWidth = 27
+        local columns = math.max(1, math.floor((leftWidth + 1) / (columnWidth + 1)))
+        columnWidth = math.floor((leftWidth + 1) / columns) - 1
+        -- Small screens use the bottom row for the combined total.
+        local rowsPerColumn = sideBySide and availableHeight or availableHeight - 1
+        local perPage = columns * rowsPerColumn
+        local pages = math.ceil(#reactors / perPage)
+        local now = os.epoch("utc")
+
+        if now - pageStarted >= PAGE_SECONDS * 1000 then
+            page = page + 1
+            pageStarted = now
+        end
+        if page > pages then page = 1 end
+
+        if pages > 1 then
+            local label = "Devices: " .. #reactors .. "  |  Page " .. page .. "/" .. pages
+            text(1, 2, label .. string.rep(" ", width), colors.yellow, width)
+        end
+
+        local first = (page - 1) * perPage + 1
+        local last = math.min(#reactors, first + perPage - 1)
+
+        for i = first, last do
+            local data = reactors[i]
+            local slot = i - first
+            local x = 1 + math.floor(slot / rowsPerColumn) * (columnWidth + 1)
+            local y = contentTop + slot % rowsPerColumn
+            local pct = ""
+
+            if type(data.stored) == "number"
+                and type(data.capacity) == "number"
+                and data.capacity > 0
+            then
+                pct = string.format(" %.0f%%", data.stored / data.capacity * 100)
+            end
+
+            local message, color
+
+            if not data.connected then
+                message = (data.kind == "thermo" and "T" or "R") .. data.index .. " not connected"
+                color = colors.red
+            elseif data.kind == "thermo" then
+                message = "T" .. data.index .. " " .. energy(data.stored) .. pct
+                    .. " C:" .. (type(data.coolant) == "number"
+                        and string.format("%.0f", data.coolant) or "N/A")
+                color = colors.cyan
+            else
+                local state = "N/A"
+                color = colors.gray
+                if type(data.running) == "boolean" then
+                    state = data.running and "RUN" or "IDLE"
+                    color = data.running and colors.lime or colors.orange
+                end
+                message = "R" .. data.index .. " " .. state .. " "
+                    .. energy(data.stored) .. pct
+                    .. (type(data.fuel) == "number"
+                        and string.format(" F%.0f", data.fuel) or "")
+            end
+
+            text(x, y, message, color, columnWidth)
+        end
+    end
+
+    for index, data in ipairs(compact and {} or reactors) do
         local top = contentTop
             + math.floor((index - 1) * availableHeight / count)
         local bottom = contentTop

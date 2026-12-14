@@ -16,6 +16,9 @@ local POCKET_PROTOCOL = "powah_pocket_v1"
 
 local REFRESH_SECONDS = 2
 local STALE_SECONDS = 10
+-- Entries not heard from for this long are dropped, so renamed or removed
+-- devices stop showing as OFFLINE forever.
+local FORGET_SECONDS = 120
 local PAGE_SECONDS = 10
 
 local MIN_TEXT_SCALE = 0.5
@@ -188,6 +191,11 @@ local function receiveTelemetry(sender, message)
 
     data.kind = message.kind == "thermo" and "thermo" or "reactor"
 
+    -- Banks with many devices report how long one pass takes.
+    if finite(message.interval) and message.interval > 0 then
+        data.interval = message.interval
+    end
+
     latest[data.name] = data
 end
 
@@ -218,15 +226,23 @@ local function makeSnapshot()
         }
     }
 
+    for key, cached in pairs(latest) do
+        if (now - cached.received) / 1000 > FORGET_SECONDS then
+            latest[key] = nil
+        end
+    end
+
     for _, cached in pairs(latest) do
         local age = math.max(0, (now - cached.received) / 1000)
+        local staleAfter = math.max(STALE_SECONDS, 3 * (cached.interval or 0))
 
         local data = {
             name = cached.name,
             sender = cached.sender,
             age = age,
             connected = cached.connected,
-            stale = age > STALE_SECONDS
+            stale = age > staleAfter,
+            staleAfter = staleAfter
         }
 
         if data.stale then

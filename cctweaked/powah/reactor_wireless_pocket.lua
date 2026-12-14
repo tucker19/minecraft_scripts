@@ -164,7 +164,7 @@ local function draw()
 
             local effectiveAge = (tonumber(data.age) or 0) + (age or 0)
             local stale = lost
-                or effectiveAge > (snapshot.staleSeconds or 10)
+                or effectiveAge > (data.staleAfter or snapshot.staleSeconds or 10)
                 or data.stale == true
 
             local status
