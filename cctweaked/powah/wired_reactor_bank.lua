@@ -365,19 +365,62 @@ while true do
         columnWidth = math.floor((leftWidth + 1) / columns) - 1
         -- Small screens use the bottom row for the combined total.
         local rowsPerColumn = sideBySide and availableHeight or availableHeight - 1
-        local perPage = columns * rowsPerColumn
-        local pages = math.ceil(#reactors / perPage)
-        local now = os.epoch("utc")
 
-        if now - pageStarted >= PAGE_SECONDS * 1000 then
-            page = page + 1
-            pageStarted = now
+        local function short(v)
+            if type(v) ~= "number" then return "N/A" end
+            if v >= 1e9 then return string.format("%.2fG", v / 1e9) end
+            if v >= 1e6 then return string.format("%.2fM", v / 1e6) end
+            if v >= 1e3 then return string.format("%.1fk", v / 1e3) end
+            return string.format("%.0f", v)
         end
-        if page > pages then page = 1 end
 
+        local function num(v)
+            return type(v) == "number" and string.format("%.0f", v) or "N/A"
+        end
 
-        -- List devices needing attention first: unreadable, no coolant.
-        local order, problems, thermos, noCoolant = {}, {}, 0, 0
+        local function pctOf(data)
+            if type(data.stored) == "number"
+                and type(data.capacity) == "number"
+                and data.capacity > 0
+            then
+                return string.format(" %.0f%%", data.stored / data.capacity * 100)
+            end
+            return ""
+        end
+
+        -- Reactors get three lines (state, stored/max, fuel C RS T);
+        -- thermos stay on one line so 160 of them still page reasonably.
+        local function entryLines(data)
+            local tag = (data.kind == "thermo" and "T" or "R") .. data.index
+
+            if not data.connected then
+                return {{tag .. " not connected", colors.red}}
+            elseif data.kind == "thermo" then
+                return {{
+                    tag .. " " .. short(data.stored) .. "/" .. short(data.capacity)
+                        .. pctOf(data) .. " C:" .. num(data.coolant),
+                    data.coolant == 0 and colors.orange or colors.cyan
+                }}
+            end
+
+            local state, color = "N/A", colors.gray
+            if type(data.running) == "boolean" then
+                state = data.running and "RUNNING" or "IDLE"
+                color = data.running and colors.lime or colors.orange
+            end
+
+            return {
+                {"Reactor " .. data.index .. " - " .. state, color},
+                {" " .. energy(data.stored) .. " / " .. short(data.capacity) .. pctOf(data), colors.white},
+                {" F:" .. num(data.fuel) .. " C:" .. num(data.carbon)
+                    .. " RS:" .. num(data.redstone) .. " T:" .. num(data.temperature), colors.lightGray},
+            }
+        end
+
+        -- List devices needing attention first (unreadable, no coolant),
+        -- then reactors, then thermos.
+        local problems, reactorList, thermoList = {}, {}, {}
+        local thermos, noCoolant = 0, 0
         for _, data in ipairs(reactors) do
             local bad = not data.connected or type(data.stored) ~= "number"
             if data.kind == "thermo" then
@@ -387,9 +430,45 @@ while true do
                     bad = true
                 end
             end
-            if bad then problems[#problems + 1] = data else order[#order + 1] = data end
+            if bad then
+                problems[#problems + 1] = data
+            elseif data.kind == "thermo" then
+                thermoList[#thermoList + 1] = data
+            else
+                reactorList[#reactorList + 1] = data
+            end
         end
-        for i = #problems, 1, -1 do table.insert(order, 1, problems[i]) end
+
+        local order = {}
+        for _, list in ipairs({problems, reactorList, thermoList}) do
+            for _, data in ipairs(list) do order[#order + 1] = data end
+        end
+
+        -- Flow variable-height entries into columns, then pages.
+        local pageList, current = {}, {}
+        local column, row = 0, 0
+        for _, data in ipairs(order) do
+            local lines = entryLines(data)
+            if row + #lines > rowsPerColumn then
+                column, row = column + 1, 0
+                if column >= columns then
+                    pageList[#pageList + 1] = current
+                    current, column = {}, 0
+                end
+            end
+            current[#current + 1] = {lines = lines, column = column, row = row}
+            row = row + #lines
+        end
+        if #current > 0 then pageList[#pageList + 1] = current end
+
+        local pages = math.max(1, #pageList)
+        local now = os.epoch("utc")
+
+        if now - pageStarted >= PAGE_SECONDS * 1000 then
+            page = page + 1
+            pageStarted = now
+        end
+        if page > pages then page = 1 end
 
         local summary = "R:" .. (#reactors - thermos) .. " T:" .. thermos
             .. "  Problems:" .. #problems
@@ -398,47 +477,11 @@ while true do
         text(1, 2, summary .. string.rep(" ", width),
             #problems > 0 and colors.orange or colors.lime, width)
 
-        local first = (page - 1) * perPage + 1
-        local last = math.min(#order, first + perPage - 1)
-
-        for i = first, last do
-            local data = order[i]
-            local slot = i - first
-            local x = 1 + math.floor(slot / rowsPerColumn) * (columnWidth + 1)
-            local y = contentTop + slot % rowsPerColumn
-            local pct = ""
-
-            if type(data.stored) == "number"
-                and type(data.capacity) == "number"
-                and data.capacity > 0
-            then
-                pct = string.format(" %.0f%%", data.stored / data.capacity * 100)
+        for _, entry in ipairs(pageList[page] or {}) do
+            local x = 1 + entry.column * (columnWidth + 1)
+            for i, line in ipairs(entry.lines) do
+                text(x, contentTop + entry.row + i - 1, line[1], line[2], columnWidth)
             end
-
-            local message, color
-
-            if not data.connected then
-                message = (data.kind == "thermo" and "T" or "R") .. data.index .. " not connected"
-                color = colors.red
-            elseif data.kind == "thermo" then
-                message = "T" .. data.index .. " " .. energy(data.stored) .. pct
-                    .. " C:" .. (type(data.coolant) == "number"
-                        and string.format("%.0f", data.coolant) or "N/A")
-                color = colors.cyan
-            else
-                local state = "N/A"
-                color = colors.gray
-                if type(data.running) == "boolean" then
-                    state = data.running and "RUN" or "IDLE"
-                    color = data.running and colors.lime or colors.orange
-                end
-                message = "R" .. data.index .. " " .. state .. " "
-                    .. energy(data.stored) .. pct
-                    .. (type(data.fuel) == "number"
-                        and string.format(" F%.0f", data.fuel) or "")
-            end
-
-            text(x, y, message, color, columnWidth)
         end
     end
 
