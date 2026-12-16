@@ -224,6 +224,10 @@ function receiveTelemetry(sender, message)
 
     data.kind = message.kind == "thermo" and "thermo" or "reactor"
 
+    if type(message.state) == "string" then
+        data.state = message.state
+    end
+
     -- Banks with many devices report how long one pass takes.
     if finite(message.interval) and message.interval > 0 then
         data.interval = message.interval
@@ -308,7 +312,27 @@ local function makeSnapshot()
             snapshot.totals.online = snapshot.totals.online + 1
 
             -- Thermo generators report no running state; show them as THERMO.
-            if cached.kind == "thermo" then
+            -- Thermos send an inferred state (RUNNING / FULL / NO COOLANT).
+            -- Statuses map onto the reactor ones so the pocket shows them too.
+            if cached.kind == "thermo" and cached.state == "RUNNING" then
+                data.status = "active"
+                data.statusText = "RUNNING"
+                data.color = colors.lime
+                snapshot.totals.active = snapshot.totals.active + 1
+
+            elseif cached.kind == "thermo" and cached.state == "FULL" then
+                data.status = "idle_charged"
+                data.statusText = "FULL"
+                data.color = colors.yellow
+                snapshot.totals.idleCharged = snapshot.totals.idleCharged + 1
+
+            elseif cached.kind == "thermo" and cached.state == "NO COOLANT" then
+                data.status = "inactive"
+                data.statusText = "NO COOLANT"
+                data.color = colors.red
+                snapshot.totals.inactive = snapshot.totals.inactive + 1
+
+            elseif cached.kind == "thermo" then
                 data.status = "thermo"
                 data.statusText = "THERMO"
                 data.color = colors.cyan

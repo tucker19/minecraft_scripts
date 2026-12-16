@@ -179,6 +179,21 @@ while true do
             data.stored = read(device, {"getStoredEnergy", "getEnergy"})
             data.capacity = getCapacity(device, name)
             data.coolant = read(device, {"getCoolantInTank"})
+
+            -- Thermos have no isRunning(), so infer it: no coolant or a
+            -- full buffer stops generation. A missing heat source can't be
+            -- detected and will still show RUNNING.
+            if data.coolant == 0 then
+                data.state, data.running = "NO COOLANT", false
+            elseif type(data.stored) == "number"
+                and type(data.capacity) == "number"
+                and data.capacity > 0
+                and data.stored >= data.capacity
+            then
+                data.state, data.running = "FULL", false
+            elseif type(data.coolant) == "number" then
+                data.state, data.running = "RUNNING", true
+            end
         elseif device then
             data.stored = read(device, {"getStoredEnergy", "getEnergy"})
             data.capacity = getCapacity(device, name)
@@ -243,6 +258,7 @@ while true do
                 stored      = data.stored,
                 capacity    = data.capacity,
                 running     = data.running,
+                state       = data.state,
                 fuel        = data.fuel,
                 carbon      = data.carbon,
                 redstone    = data.redstone,
@@ -412,9 +428,18 @@ while true do
 
         local coolantColor = data.coolant == 0 and colors.orange or colors.cyan
 
+        if thermo then
+            state = data.state or "N/A"
+            stateColor = (state == "RUNNING" and colors.lime)
+                or (state == "FULL" and colors.yellow)
+                or (state == "NO COOLANT" and colors.red)
+                or colors.gray
+        end
+
         if compact and thermo then
-            return {{tag .. " " .. short(data.stored) .. "/" .. short(data.capacity)
-                .. (percent(data, " %.0f%%") or "") .. " C:" .. num(data.coolant), coolantColor}}
+            local shortState = ({RUNNING = "RUN", FULL = "FULL", ["NO COOLANT"] = "NOCOOL"})[state] or state
+            return {{tag .. " " .. shortState .. " " .. short(data.stored) .. "/" .. short(data.capacity)
+                .. (percent(data, " %.0f%%") or "") .. " C:" .. num(data.coolant), stateColor}}
         elseif compact then
             return {{tag .. " " .. (state == "RUNNING" and "RUN" or state) .. " "
                 .. short(data.stored) .. (percent(data, " %.0f%%") or "")
@@ -430,7 +455,7 @@ while true do
 
         if thermo then
             return {
-                {label, colors.cyan},
+                {label .. " - " .. state, stateColor},
                 {"Stored: " .. energy(data.stored), colors.white},
                 maxLine,
                 {"Coolant: " .. value(data.coolant) .. " mB", coolantColor},
