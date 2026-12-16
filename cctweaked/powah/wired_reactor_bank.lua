@@ -388,7 +388,7 @@ while true do
             return ""
         end
 
-        -- Reactors get three lines (state, stored/max, fuel C RS T);
+        -- Reactors get five lines (state, stored, max, fuel/C, RS/T);
         -- thermos stay on one line so 160 of them still page reasonably.
         local function entryLines(data)
             local tag = (data.kind == "thermo" and "T" or "R") .. data.index
@@ -409,11 +409,23 @@ while true do
                 color = data.running and colors.lime or colors.orange
             end
 
+            local maxLine = {"Max: N/A", colors.gray}
+            if type(data.stored) == "number"
+                and type(data.capacity) == "number"
+                and data.capacity > 0
+            then
+                maxLine = {string.format("Max: %s (%.1f%%)",
+                    energy(data.capacity),
+                    data.stored / data.capacity * 100), colors.white}
+            end
+
+            -- Same five lines the full layout has always shown.
             return {
                 {"Reactor " .. data.index .. " - " .. state, color},
-                {" " .. energy(data.stored) .. " / " .. short(data.capacity) .. pctOf(data), colors.white},
-                {" F:" .. num(data.fuel) .. " C:" .. num(data.carbon)
-                    .. " RS:" .. num(data.redstone) .. " T:" .. num(data.temperature), colors.lightGray},
+                {"Stored: " .. energy(data.stored), colors.white},
+                maxLine,
+                {"Fuel: " .. value(data.fuel) .. " C:" .. value(data.carbon), colors.white},
+                {"RS:" .. value(data.redstone) .. " T:" .. value(data.temperature), colors.white},
             }
         end
 
