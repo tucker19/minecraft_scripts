@@ -1,5 +1,15 @@
+-- Usage: wired_reactor_bank ["Bank Name"] [--compact]
 local args = {...}
-local BANK_NAME = args[1] or os.getComputerLabel() or ("Bank " .. os.getComputerID())
+local COMPACT_ARG = false
+local positional = {}
+for _, arg in ipairs(args) do
+    if arg == "--compact" or arg == "-c" then
+        COMPACT_ARG = true
+    else
+        positional[#positional + 1] = arg
+    end
+end
+local BANK_NAME = positional[1] or os.getComputerLabel() or ("Bank " .. os.getComputerID())
 
 -- Optional wireless link: without a wireless/ender modem this still runs
 -- the local monitor display, it just doesn't broadcast.
@@ -11,7 +21,10 @@ end
 
 local REFRESH_SECONDS = 2
 local TEXT_SCALE = 0.5
-local PAGE_SECONDS = 6
+local PAGE_SECONDS = 10
+-- Compact (one line per device) is forced at this many devices.
+local FORCE_COMPACT_AT = 256
+local COLUMN_GAP = 2
 
 -- Peripheral types this bank monitors. Advanced Peripherals documents the
 -- reactor as "uraniniteReactor"; older scripts used "uraninite_reactor".
@@ -349,220 +362,150 @@ while true do
     local panelX = dividerX + 2
     local panelWidth = width - panelX + 1
 
-    -- Divide available height evenly between reactors.
+    -- Grid of fixed-size slots with rotating pages, like the dashboard.
+    -- Full: reactors 5 lines, thermos 4. Compact: one line per device.
     local contentTop = 4
-    local availableHeight = height - contentTop + 1
-    local count = math.max(1, #reactors)
+    local compact = COMPACT_ARG or #reactors >= FORCE_COMPACT_AT
+    local slotHeight = compact and 1 or 6
+    local minColumnWidth = compact and 32 or 24
+    local areaHeight = math.max(1, height - contentTop) -- bottom row = footer
+    local columns = math.max(1, math.floor((leftWidth + COLUMN_GAP) / (minColumnWidth + COLUMN_GAP)))
+    local columnWidth = math.floor((leftWidth - (columns - 1) * COLUMN_GAP) / columns)
+    local rowsPerColumn = math.max(1, math.floor(areaHeight / slotHeight))
+    local perPage = columns * rowsPerColumn
 
-    -- With many devices the even split leaves 1-3 rows each, which hid
-    -- every reading. Switch to one line per device, in columns and pages.
-    local compact = #reactors > 0
-        and math.floor(availableHeight / count) < 4
-
-    if compact then
-        local columnWidth = 27
-        local columns = math.max(1, math.floor((leftWidth + 1) / (columnWidth + 1)))
-        columnWidth = math.floor((leftWidth + 1) / columns) - 1
-        -- Small screens use the bottom row for the combined total.
-        local rowsPerColumn = sideBySide and availableHeight or availableHeight - 1
-
-        local function short(v)
-            if type(v) ~= "number" then return "N/A" end
-            if v >= 1e9 then return string.format("%.2fG", v / 1e9) end
-            if v >= 1e6 then return string.format("%.2fM", v / 1e6) end
-            if v >= 1e3 then return string.format("%.1fk", v / 1e3) end
-            return string.format("%.0f", v)
-        end
-
-        local function num(v)
-            return type(v) == "number" and string.format("%.0f", v) or "N/A"
-        end
-
-        local function pctOf(data)
-            if type(data.stored) == "number"
-                and type(data.capacity) == "number"
-                and data.capacity > 0
-            then
-                return string.format(" %.0f%%", data.stored / data.capacity * 100)
-            end
-            return ""
-        end
-
-        -- Reactors get five lines (state, stored, max, fuel/C, RS/T);
-        -- thermos stay on one line so 160 of them still page reasonably.
-        local function entryLines(data)
-            local tag = (data.kind == "thermo" and "T" or "R") .. data.index
-
-            if not data.connected then
-                return {{tag .. " not connected", colors.red}}
-            elseif data.kind == "thermo" then
-                return {{
-                    tag .. " " .. short(data.stored) .. "/" .. short(data.capacity)
-                        .. pctOf(data) .. " C:" .. num(data.coolant),
-                    data.coolant == 0 and colors.orange or colors.cyan
-                }}
-            end
-
-            local state, color = "N/A", colors.gray
-            if type(data.running) == "boolean" then
-                state = data.running and "RUNNING" or "IDLE"
-                color = data.running and colors.lime or colors.orange
-            end
-
-            local maxLine = {"Max: N/A", colors.gray}
-            if type(data.stored) == "number"
-                and type(data.capacity) == "number"
-                and data.capacity > 0
-            then
-                maxLine = {string.format("Max: %s (%.1f%%)",
-                    energy(data.capacity),
-                    data.stored / data.capacity * 100), colors.white}
-            end
-
-            -- Same five lines the full layout has always shown.
-            return {
-                {"Reactor " .. data.index .. " - " .. state, color},
-                {"Stored: " .. energy(data.stored), colors.white},
-                maxLine,
-                {"Fuel: " .. value(data.fuel) .. " C:" .. value(data.carbon), colors.white},
-                {"RS:" .. value(data.redstone) .. " T:" .. value(data.temperature), colors.white},
-            }
-        end
-
-        -- List devices needing attention first (unreadable, no coolant),
-        -- then reactors, then thermos.
-        local problems, reactorList, thermoList = {}, {}, {}
-        local thermos, noCoolant = 0, 0
-        for _, data in ipairs(reactors) do
-            local bad = not data.connected or type(data.stored) ~= "number"
-            if data.kind == "thermo" then
-                thermos = thermos + 1
-                if data.coolant == 0 then
-                    noCoolant = noCoolant + 1
-                    bad = true
-                end
-            end
-            if bad then
-                problems[#problems + 1] = data
-            elseif data.kind == "thermo" then
-                thermoList[#thermoList + 1] = data
-            else
-                reactorList[#reactorList + 1] = data
-            end
-        end
-
-        local order = {}
-        for _, list in ipairs({problems, reactorList, thermoList}) do
-            for _, data in ipairs(list) do order[#order + 1] = data end
-        end
-
-        -- Flow variable-height entries into columns, then pages.
-        local pageList, current = {}, {}
-        local column, row = 0, 0
-        for _, data in ipairs(order) do
-            local lines = entryLines(data)
-            if row + #lines > rowsPerColumn then
-                column, row = column + 1, 0
-                if column >= columns then
-                    pageList[#pageList + 1] = current
-                    current, column = {}, 0
-                end
-            end
-            current[#current + 1] = {lines = lines, column = column, row = row}
-            row = row + #lines
-        end
-        if #current > 0 then pageList[#pageList + 1] = current end
-
-        local pages = math.max(1, #pageList)
-        local now = os.epoch("utc")
-
-        if now - pageStarted >= PAGE_SECONDS * 1000 then
-            page = page + 1
-            pageStarted = now
-        end
-        if page > pages then page = 1 end
-
-        local summary = "R:" .. (#reactors - thermos) .. " T:" .. thermos
-            .. "  Problems:" .. #problems
-            .. (noCoolant > 0 and (" (no coolant " .. noCoolant .. ")") or "")
-            .. (pages > 1 and ("  Pg " .. page .. "/" .. pages) or "")
-        text(1, 2, summary .. string.rep(" ", width),
-            #problems > 0 and colors.orange or colors.lime, width)
-
-        for _, entry in ipairs(pageList[page] or {}) do
-            local x = 1 + entry.column * (columnWidth + 1)
-            for i, line in ipairs(entry.lines) do
-                text(x, contentTop + entry.row + i - 1, line[1], line[2], columnWidth)
-            end
-        end
+    local function short(v)
+        if type(v) ~= "number" then return "N/A" end
+        if v >= 1e9 then return string.format("%.2fG", v / 1e9) end
+        if v >= 1e6 then return string.format("%.2fM", v / 1e6) end
+        if v >= 1e3 then return string.format("%.1fk", v / 1e3) end
+        return string.format("%.0f", v)
     end
 
-    for index, data in ipairs(compact and {} or reactors) do
-        local top = contentTop
-            + math.floor((index - 1) * availableHeight / count)
-        local bottom = contentTop
-            + math.floor(index * availableHeight / count) - 1
-        local rowsAvailable = bottom - top + 1
-        local row = top
+    local function num(v)
+        return type(v) == "number" and string.format("%.0f", v) or "N/A"
+    end
 
-        local function line(message, color)
-            if row <= bottom then
-                text(1, row, message, color, leftWidth)
-                row = row + 1
-            end
-        end
-
-        if data.kind == "thermo" then
-            line("Thermo " .. data.index, colors.cyan)
-        else
-            local status = "N/A"
-            local statusColor = colors.gray
-
-            if type(data.running) == "boolean" then
-                status = data.running and "RUNNING" or "IDLE"
-                statusColor = data.running and colors.lime or colors.orange
-            end
-
-            line("Reactor " .. data.index .. " - " .. status, statusColor)
-        end
-        line("Stored: " .. energy(data.stored))
-
+    local function percent(data, fmt)
         if type(data.stored) == "number"
             and type(data.capacity) == "number"
             and data.capacity > 0
         then
-            line(string.format(
-                "Max: %s (%.1f%%)",
-                energy(data.capacity),
-                data.stored / data.capacity * 100
-            ))
-        else
-            line("Max: N/A", colors.gray)
-        end
-
-        if data.kind == "thermo" then
-            line("Coolant: " .. value(data.coolant) .. " mB")
-        elseif leftWidth >= 36 and rowsAvailable >= 8 then
-            line("Fuel: " .. value(data.fuel))
-            line("Carbon: " .. value(data.carbon))
-            line("Redstone: " .. value(data.redstone))
-            line("Temperature: " .. value(data.temperature))
-        else
-            line(
-                "Fuel:" .. value(data.fuel)
-                    .. " C:" .. value(data.carbon)
-            )
-            line(
-                "RS:" .. value(data.redstone)
-                    .. " T:" .. value(data.temperature)
-            )
-        end
-
-        -- Show network names only when there is spare vertical space.
-        if row < bottom then
-            line(data.name, colors.gray)
+            return string.format(fmt, data.stored / data.capacity * 100)
         end
     end
+
+    local function entryLines(data)
+        local thermo = data.kind == "thermo"
+        local label = (thermo and "Thermo " or "Reactor ") .. data.index
+        local tag = (thermo and "T" or "R") .. data.index
+
+        if not data.connected then
+            return {{(compact and tag or label) .. " - NOT CONNECTED", colors.red}}
+        end
+
+        local state, stateColor = "N/A", colors.gray
+        if type(data.running) == "boolean" then
+            state = data.running and "RUNNING" or "IDLE"
+            stateColor = data.running and colors.lime or colors.orange
+        end
+
+        local coolantColor = data.coolant == 0 and colors.orange or colors.cyan
+
+        if compact and thermo then
+            return {{tag .. " " .. short(data.stored) .. "/" .. short(data.capacity)
+                .. (percent(data, " %.0f%%") or "") .. " C:" .. num(data.coolant), coolantColor}}
+        elseif compact then
+            return {{tag .. " " .. (state == "RUNNING" and "RUN" or state) .. " "
+                .. short(data.stored) .. (percent(data, " %.0f%%") or "")
+                .. " F" .. num(data.fuel) .. " C" .. num(data.carbon)
+                .. " RS" .. num(data.redstone) .. " T" .. num(data.temperature), stateColor}}
+        end
+
+        local maxLine = {"Max: N/A", colors.gray}
+        local pct = percent(data, " (%.1f%%)")
+        if pct then
+            maxLine = {"Max: " .. energy(data.capacity) .. pct, colors.white}
+        end
+
+        if thermo then
+            return {
+                {label, colors.cyan},
+                {"Stored: " .. energy(data.stored), colors.white},
+                maxLine,
+                {"Coolant: " .. value(data.coolant) .. " mB", coolantColor},
+            }
+        end
+
+        return {
+            {label .. " - " .. state, stateColor},
+            {"Stored: " .. energy(data.stored), colors.white},
+            maxLine,
+            {"Fuel: " .. value(data.fuel) .. " C:" .. value(data.carbon), colors.white},
+            {"RS:" .. value(data.redstone) .. " T:" .. value(data.temperature), colors.white},
+        }
+    end
+
+    -- Devices needing attention first (unreadable, no coolant),
+    -- then reactors, then thermos.
+    local problems, reactorList, thermoList = {}, {}, {}
+    local thermos, noCoolant = 0, 0
+    for _, data in ipairs(reactors) do
+        local bad = not data.connected or type(data.stored) ~= "number"
+        if data.kind == "thermo" then
+            thermos = thermos + 1
+            if data.coolant == 0 then
+                noCoolant = noCoolant + 1
+                bad = true
+            end
+        end
+        if bad then
+            problems[#problems + 1] = data
+        elseif data.kind == "thermo" then
+            thermoList[#thermoList + 1] = data
+        else
+            reactorList[#reactorList + 1] = data
+        end
+    end
+
+    local order = {}
+    for _, list in ipairs({problems, reactorList, thermoList}) do
+        for _, data in ipairs(list) do order[#order + 1] = data end
+    end
+
+    local pages = math.max(1, math.ceil(#order / perPage))
+    local now = os.epoch("utc")
+    if page > pages then
+        page, pageStarted = 1, now
+    elseif now - pageStarted >= PAGE_SECONDS * 1000 then
+        page, pageStarted = page % pages + 1, now
+    end
+
+    if #reactors > 0 then
+        local summary = "R:" .. (#reactors - thermos) .. " T:" .. thermos
+            .. "  Problems:" .. #problems
+            .. (noCoolant > 0 and (" (no coolant " .. noCoolant .. ")") or "")
+            .. (compact and "  [compact]" or "")
+        text(1, 2, summary .. string.rep(" ", width),
+            #problems > 0 and colors.orange or colors.lime, width)
+    end
+
+    local first = (page - 1) * perPage + 1
+    for i = first, math.min(#order, first + perPage - 1) do
+        local slot = i - first
+        local x = 1 + math.floor(slot / rowsPerColumn) * (columnWidth + COLUMN_GAP)
+        local y = contentTop + (slot % rowsPerColumn) * slotHeight
+        for n, line in ipairs(entryLines(order[i])) do
+            text(x, y + n - 1, line[1], line[2], columnWidth)
+        end
+    end
+
+    local footer = "Page " .. page .. "/" .. pages
+    if not sideBySide then
+        footer = footer .. " | Stored: "
+            .. (storedCount > 0 and energy(totalStored) or "N/A")
+    end
+    text(1, height, footer, colors.gray, leftWidth)
 
     if #reactors == 0 then
         text(1, 4, "No reactors or thermos found.", colors.red, leftWidth)
@@ -667,15 +610,6 @@ while true do
         elseif #reactors > 0 and not fraction then
             centered(height, "Set capacity API", colors.orange)
         end
-    else
-        -- Fallback for small terminals, not the intended monitor layout.
-        text(
-            1, height,
-            "Combined stored: "
-                .. (storedCount > 0 and energy(totalStored) or "N/A"),
-            colors.cyan,
-            width
-        )
     end
 
     -- Only transmit rows that changed.

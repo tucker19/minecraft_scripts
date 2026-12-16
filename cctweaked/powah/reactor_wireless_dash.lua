@@ -1,6 +1,16 @@
+-- Usage: reactor_wireless_dash ["hostname"] [--compact]
 local args = {...}
+local COMPACT_ARG = false
+local positional = {}
+for _, arg in ipairs(args) do
+    if arg == "--compact" or arg == "-c" then
+        COMPACT_ARG = true
+    else
+        positional[#positional + 1] = arg
+    end
+end
 
-local DASHBOARD_HOSTNAME = args[1] or os.getComputerLabel()
+local DASHBOARD_HOSTNAME = positional[1] or os.getComputerLabel()
 
 if not DASHBOARD_HOSTNAME or DASHBOARD_HOSTNAME == "" then
     print("No dashboard hostname provided or computer label set.")
@@ -26,6 +36,10 @@ local MAX_TEXT_SCALE = 2
 local MIN_COLUMN_WIDTH = 28
 local MIN_SLOT_HEIGHT = 7
 local COLUMN_GAP = 2
+-- Compact (one line per device) is forced at this many devices.
+local FORCE_COMPACT_AT = 512
+local COMPACT_COLUMN_WIDTH = 40
+local compactMode = COMPACT_ARG
 
 local latest = {}
 local previousRows = {}
@@ -34,6 +48,7 @@ local currentPage = 1
 local pageStarted = os.epoch("utc")
 local scaleCount = nil
 local scaleWidth, scaleHeight
+local scaleMode
 local forwardingStatus = "Waiting"
 
 local modem = peripheral.find("modem", function(_, device)
@@ -94,13 +109,13 @@ local function layout(width, height)
         1,
         math.floor(
             (leftWidth + COLUMN_GAP)
-            / (MIN_COLUMN_WIDTH + COLUMN_GAP)
+            / ((compactMode and COMPACT_COLUMN_WIDTH or MIN_COLUMN_WIDTH) + COLUMN_GAP)
         )
     )
 
     local rows = math.max(
         1,
-        math.floor(availableHeight / MIN_SLOT_HEIGHT)
+        math.floor(availableHeight / (compactMode and 1 or MIN_SLOT_HEIGHT))
     )
 
     return {
@@ -125,6 +140,7 @@ local function updateScale(count)
     local width, height = screen.getSize()
 
     if scaleCount == count
+        and scaleMode == compactMode
         and scaleWidth == width
         and scaleHeight == height
     then
@@ -150,6 +166,7 @@ local function updateScale(count)
     screen.setTextScale(selected)
 
     scaleCount = count
+    scaleMode = compactMode
     scaleWidth, scaleHeight = screen.getSize()
     previousRows = {}
 
@@ -404,6 +421,7 @@ local function drawDashboard(snapshot)
     local reactors = snapshot.reactors
     local totals = snapshot.totals
 
+    compactMode = COMPACT_ARG or #reactors >= FORCE_COMPACT_AT
     updateScale(#reactors)
 
     local width, height = screen.getSize()
@@ -505,7 +523,8 @@ local function drawDashboard(snapshot)
 
         local x = 1 + column * (columnWidth + COLUMN_GAP)
         local top = l.top
-            + math.floor(gridRow * l.availableHeight / usedRows)
+            + (compactMode and gridRow
+                or math.floor(gridRow * l.availableHeight / usedRows))
 
         local bottom = l.top
             + math.floor((gridRow + 1) * l.availableHeight / usedRows)
@@ -520,6 +539,38 @@ local function drawDashboard(snapshot)
             end
         end
 
+        local function short(v)
+            if not finite(v) then return "N/A" end
+            if v >= 1e9 then return string.format("%.2fG", v / 1e9) end
+            if v >= 1e6 then return string.format("%.2fM", v / 1e6) end
+            if v >= 1e3 then return string.format("%.1fk", v / 1e3) end
+            return string.format("%.0f", v)
+        end
+
+        local function num(v)
+            return finite(v) and string.format("%.0f", v) or "N/A"
+        end
+
+        if compactMode then
+            -- One line per device: name, status, stored, %, key readings.
+            local pct = finite(data.fraction)
+                and string.format(" %.0f%%", data.fraction * 100) or ""
+            local message = data.name .. " " .. data.statusText
+
+            if data.status ~= "offline" and data.status ~= "no_reactor" then
+                message = message .. " " .. short(data.stored) .. pct
+                if data.kind == "thermo" then
+                    message = message .. " C:" .. num(data.coolant)
+                else
+                    message = message .. " F" .. num(data.fuel)
+                        .. " C" .. num(data.carbon)
+                        .. " RS" .. num(data.redstone)
+                        .. " T" .. num(data.temperature)
+                end
+            end
+
+            text(x, top, message, data.color, columnWidth)
+        else
         line(data.name .. " - " .. data.statusText, data.color)
         line("Stored: " .. energy(data.stored))
 
@@ -553,6 +604,7 @@ local function drawDashboard(snapshot)
                 .. " | " .. string.format("%.0fs ago", data.age),
             colors.gray
         )
+        end
     end
 
     if #reactors == 0 then
@@ -567,6 +619,7 @@ local function drawDashboard(snapshot)
     text(
         1, height,
         "Page " .. currentPage .. "/" .. pageCount
+            .. (compactMode and " [compact]" or "")
             .. " | Pocket: " .. forwardingStatus,
         colors.gray,
         l.leftWidth
